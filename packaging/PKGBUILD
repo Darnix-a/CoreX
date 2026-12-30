@@ -30,7 +30,9 @@ pkgver() {
 package() {
     cd "${srcdir}/CoreX"
     install -Dm755 corex "${pkgdir}/usr/lib/corex/corex"
-    install -Dm644 corex_bg.py "${pkgdir}/usr/lib/corex/corex_bg.py"
+    for module in corexlib/*.py; do
+        install -Dm644 "$module" "${pkgdir}/usr/lib/corex/$module"
+    done
     install -d "${pkgdir}/usr/bin"
     ln -sf ../lib/corex/corex "${pkgdir}/usr/bin/corex"
     ln -sf corex "${pkgdir}/usr/bin/cx"

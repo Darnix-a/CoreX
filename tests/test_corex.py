@@ -1,6 +1,4 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -18,13 +16,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import corex_macos
-
-loader = importlib.machinery.SourceFileLoader("corex_cli", str(ROOT / "corex"))
-module_spec = importlib.util.spec_from_loader(loader.name, loader)
-cx = importlib.util.module_from_spec(module_spec)
-sys.modules[loader.name] = cx
-loader.exec_module(cx)
+from corexlib import cli, config, doctor, macos_native as corex_macos, runner, settings
 
 with (ROOT / "config.default.toml").open("rb") as handle:
     STOCK = tomllib.load(handle)["commands"]
@@ -33,14 +25,9 @@ with (ROOT / "config.macos.toml").open("rb") as handle:
 
 
 class CatalogTests(unittest.TestCase):
-    def setUp(self):
-        self.macos_module = mock.patch.object(cx, "corex_macos", corex_macos, create=True)
-        self.macos_module.start()
-        self.addCleanup(self.macos_module.stop)
-
     def load(self, macos, path=None):
-        with mock.patch.object(cx, "IS_MACOS", macos):
-            return cx.load_config(path or ROOT / "config.default.toml")
+        with mock.patch.object(settings, "IS_MACOS", macos):
+            return config.load_config(path or ROOT / "config.default.toml")
 
     def test_linux_catalog_matches_stock(self):
         cfg = self.load(False)
@@ -55,8 +42,8 @@ class CatalogTests(unittest.TestCase):
         cfg = self.load(True)
         self.assertEqual(set(STOCK), set(cfg.commands))
         console = io.StringIO()
-        with mock.patch.object(cx, "IS_MACOS", True), contextlib.redirect_stdout(console):
-            self.assertFalse(cx.builtin_doctor(cfg, dry_run=True))
+        with mock.patch.object(settings, "IS_MACOS", True), contextlib.redirect_stdout(console):
+            self.assertFalse(doctor.builtin_doctor(cfg, dry_run=True))
         self.assertIn("100% Clean & Valid", console.getvalue())
         self.assertIn("Unavailable on macOS", console.getvalue())
         for spec in cfg.commands.values():
@@ -95,33 +82,33 @@ class CatalogTests(unittest.TestCase):
 
     def test_unavailable_actions_never_execute_linux_command(self):
         cfg = self.load(True)
-        with mock.patch.object(cx.subprocess, "run") as process, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(runner.subprocess, "run") as process, contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as error:
-                cx.execute_command("cuda-purge", cfg)
+                runner.execute_command("cuda-purge", cfg)
             self.assertEqual(error.exception.code, 1)
-            cx.execute_command("cuda-purge", cfg, dry_run=True)
+            runner.execute_command("cuda-purge", cfg, dry_run=True)
             process.assert_not_called()
 
     def test_builtin_arguments_and_background_dispatch(self):
         cfg = self.load(True)
         with (
-            mock.patch.object(cx, "IS_MACOS", True),
-            mock.patch.object(cx.shutil, "which", return_value="/usr/local/bin/tool"),
-            mock.patch.object(cx, "record_action_usage"),
-            mock.patch.object(cx, "dispatch_builtin", return_value=None) as run,
-            mock.patch.object(cx, "detach_background") as detach,
+            mock.patch.object(settings, "IS_MACOS", True),
+            mock.patch.object(runner.shutil, "which", return_value="/usr/local/bin/tool"),
+            mock.patch.object(runner, "record_action_usage"),
+            mock.patch.object(runner, "dispatch_builtin", return_value=None) as run,
+            mock.patch.object(runner, "detach_background") as detach,
         ):
-            cx.execute_command("rip-flac", cfg)
+            runner.execute_command("rip-flac", cfg)
             run.assert_called_once_with("rip-audio", cfg, dry_run=False, extra_args=["flac"])
-            cx.execute_command("mon-res", cfg, dry_run=True, bg_run=True, extra_args=["60"])
+            runner.execute_command("mon-res", cfg, dry_run=True, bg_run=True, extra_args=["60"])
             self.assertIn("__builtin mac-display 60", detach.call_args.args[1])
 
     def test_warnings_do_not_mutate_system_in_dry_run(self):
         cfg = self.load(True)
-        with mock.patch.object(cx, "IS_MACOS", True), mock.patch.object(cx.subprocess, "run") as run:
+        with mock.patch.object(settings, "IS_MACOS", True), mock.patch.object(runner.subprocess, "run") as run:
             with contextlib.redirect_stdout(io.StringIO()):
-                cx.execute_command("snap-clean", cfg, dry_run=True)
-                cx.execute_command("mon-dual", cfg, dry_run=True)
+                runner.execute_command("snap-clean", cfg, dry_run=True)
+                runner.execute_command("mon-dual", cfg, dry_run=True)
             run.assert_not_called()
 
 
@@ -185,7 +172,7 @@ class CLITests(unittest.TestCase):
         self.assertIn("Built-in action: cx __builtin calc", result.stdout)
 
     def test_process_arguments_keep_their_order(self):
-        parsed, unknown = cx.parse_cli_args(["proc", "100", "--nice", "-1"])
+        parsed, unknown = cli.parse_cli_args(["proc", "100", "--nice", "-1"])
         self.assertEqual(parsed.args, ["100", "--nice", "-1"])
         self.assertEqual(unknown, [])
 
