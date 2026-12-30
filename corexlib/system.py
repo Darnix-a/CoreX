@@ -502,7 +502,7 @@ def builtin_fetch(extra_args: Optional[List[str]] = None):
         f"{c1}  / ____/____   _____ ___     | |/ /{rst}",
         f"{c2} / /    / __ \\ / ___// _ \\    |   / {rst}",
         f"{c2}/ /___ / /_/ // /   /  __/   /   |  {rst}",
-        f"{c3}\\____/ \\____//_/    \\___/   /_/|_|  {c4}v3.0{rst}",
+        f"{c3}\\____/ \\____//_/    \\___/   /_/|_|  {c4}v{settings.VERSION}{rst}",
         f"{dim}──────────────────────────────────────────{rst}",
     ]
 
@@ -746,7 +746,7 @@ def builtin_sensors(extra_args: Optional[List[str]] = None):
             print(f"\n{Style.RESET}")
 
 
-# --- PHASE 3 BUILT-IN POWER UTILITIES ---
+# Hardware and system diagnostic actions
 def builtin_irq_top():
     print(box_header("HARDWARE & SOFTWARE INTERRUPTS (TOP IRQs)"))
     try:

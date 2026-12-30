@@ -7,7 +7,7 @@ from .config import CoreXConfig
 # ---------------------------------------------------------------------------
 def generate_fish_completions(cfg: CoreXConfig) -> str:
     lines = [
-        "# Fish completions for CoreX (cx) - Auto-generated Phase 3",
+        "# Fish completions for CoreX (cx) - Generated from the action catalog",
         "complete -c cx -f",
         "complete -c cx -s h -l help -d 'Show CoreX help message'",
         "complete -c cx -s v -l version -d 'Show CoreX version'",

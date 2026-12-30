@@ -102,7 +102,7 @@ def main():
         parsed.help = False
 
     if parsed.version:
-        print(f"CoreX (cx) v{VERSION} - 150+ Action Workstation Engine")
+        print(f"CoreX (cx) v{VERSION}")
         sys.exit(0)
 
     if os.access(SOURCE_DIR / "cx", os.X_OK):

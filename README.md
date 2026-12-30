@@ -6,7 +6,7 @@ I built it because I kept forgetting the commands I use for system maintenance, 
 
 There are 184 stock actions, plus whatever you add yourself. Most are ordinary Bash commands defined in TOML; more involved tools are implemented in Python. CoreX itself uses the standard library, so there is no Python dependency installation.
 
-![CoreX launcher](docs/vhs/launcher.gif)
+The 4.0 release brings Linux and macOS into one codebase.
 
 ## Install
 

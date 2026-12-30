@@ -374,7 +374,7 @@ def builtin_ai_ask(query: Optional[str], cfg: CoreXConfig):
         req = urllib.request.Request(
             f"{api_url}/api/generate",
             data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "CoreX/3.0"}
+            headers={"Content-Type": "application/json", "User-Agent": settings.USER_AGENT}
         )
         with urllib.request.urlopen(req, timeout=120.0) as resp:
             for raw_line in resp:

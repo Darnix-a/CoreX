@@ -37,7 +37,7 @@ def builtin_my_ip():
     data = {}
     # Provider 1: ipinfo.io
     try:
-        req = urllib.request.Request("https://ipinfo.io/json", headers={"User-Agent": "CoreX/3.0"})
+        req = urllib.request.Request("https://ipinfo.io/json", headers={"User-Agent": settings.USER_AGENT})
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
             if parsed.get("ip") and not parsed.get("error"):
@@ -54,7 +54,7 @@ def builtin_my_ip():
     # Provider 2: am.i.mullvad.net
     if not data:
         try:
-            req = urllib.request.Request("https://am.i.mullvad.net/json", headers={"User-Agent": "CoreX/3.0"})
+            req = urllib.request.Request("https://am.i.mullvad.net/json", headers={"User-Agent": settings.USER_AGENT})
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 if parsed.get("ip"):
@@ -71,7 +71,7 @@ def builtin_my_ip():
     # Provider 3: ipapi.co
     if not data:
         try:
-            req = urllib.request.Request("https://ipapi.co/json/", headers={"User-Agent": "CoreX/3.0"})
+            req = urllib.request.Request("https://ipapi.co/json/", headers={"User-Agent": settings.USER_AGENT})
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 if parsed.get("ip") and not parsed.get("error"):
@@ -88,7 +88,7 @@ def builtin_my_ip():
     # Provider 4: ipify.org
     if not data:
         try:
-            req = urllib.request.Request("https://api.ipify.org?format=json", headers={"User-Agent": "CoreX/3.0"})
+            req = urllib.request.Request("https://api.ipify.org?format=json", headers={"User-Agent": settings.USER_AGENT})
             with urllib.request.urlopen(req, timeout=2.0) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 if parsed.get("ip"):
@@ -334,7 +334,7 @@ def builtin_url_short(target_url: Optional[str] = None):
     # Endpoint 1: TinyURL
     try:
         enc = urllib.parse.quote(url, safe="")
-        req = urllib.request.Request(f"https://tinyurl.com/api-create.php?url={enc}", headers={"User-Agent": "CoreX/3.0"})
+        req = urllib.request.Request(f"https://tinyurl.com/api-create.php?url={enc}", headers={"User-Agent": settings.USER_AGENT})
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             out = resp.read().decode("utf-8").strip()
             if out.startswith("http://") or out.startswith("https://"):
@@ -346,7 +346,7 @@ def builtin_url_short(target_url: Optional[str] = None):
     if not short_url:
         try:
             enc = urllib.parse.quote(url, safe="")
-            req = urllib.request.Request(f"https://clck.ru/--?url={enc}", headers={"User-Agent": "CoreX/3.0"})
+            req = urllib.request.Request(f"https://clck.ru/--?url={enc}", headers={"User-Agent": settings.USER_AGENT})
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 out = resp.read().decode("utf-8").strip()
                 if out.startswith("http://") or out.startswith("https://"):
@@ -358,7 +358,7 @@ def builtin_url_short(target_url: Optional[str] = None):
     if not short_url:
         try:
             enc = urllib.parse.quote(url, safe="")
-            req = urllib.request.Request(f"https://is.gd/create.php?format=simple&url={enc}", headers={"User-Agent": "CoreX/3.0"})
+            req = urllib.request.Request(f"https://is.gd/create.php?format=simple&url={enc}", headers={"User-Agent": settings.USER_AGENT})
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 out = resp.read().decode("utf-8").strip()
                 if out.startswith("http://") or out.startswith("https://"):

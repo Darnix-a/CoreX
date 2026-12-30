@@ -445,7 +445,7 @@ def get_station_stream_title(url: str, timeout: float = 0.9) -> str:
             url,
             headers={
                 "Icy-MetaData": "1",
-                "User-Agent": "CoreX/3.0 (Linux; +https://github.com/Darnix-a/CoreX)",
+                "User-Agent": f"{settings.USER_AGENT} (+https://github.com/Darnix-a/CoreX)",
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:

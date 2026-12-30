@@ -151,6 +151,14 @@ class CLITests(unittest.TestCase):
             capture_output=True, check=check, timeout=30,
         )
 
+    def test_version_consistency(self):
+        version = settings.VERSION
+        self.assertIn(f"v{version}", self.run_cli("--version").stdout)
+        self.assertIn(f"v{version}", self.run_cli("--help").stdout)
+        self.assertIn(f"v{version}", self.run_cli("fetch").stdout)
+        self.assertIn(f"pkgver={version}.r0", (ROOT / "packaging/PKGBUILD").read_text())
+        self.assertIn(f"pkgver = {version}.r0", (ROOT / "packaging/.SRCINFO").read_text())
+
     def test_cli_uses_native_catalog(self):
         result = self.run_cli("--list")
         self.assertEqual(len(result.stdout.splitlines()), len(STOCK))

@@ -318,8 +318,8 @@ def print_banner(dry_run: bool = False, bg_run: bool = False):
     banner = f"""
 {Style.CYAN}{Style.BOLD}   ______                     _  __
   / ____/____   _____ ___     | |/ /
- / /    / __ \\ / ___// _ \\    |   / 
-/ /___ / /_/ // /   /  __/   /   |  
+ / /    / __ \\ / ___// _ \\    |   /
+/ /___ / /_/ // /   /  __/   /   |
 \\____/ \\____//_/    \\___/   /_/|_|  {Style.GRAY}CoreX v{VERSION}{badge_str}
 {Style.DARK_GRAY}──────────────────────────────────────────────────────────────────{Style.RESET}"""
     print(banner)
