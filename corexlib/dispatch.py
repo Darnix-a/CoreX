@@ -197,7 +197,7 @@ def dispatch_builtin(name: str, cfg: CoreXConfig, dry_run: bool = False, extra_a
         builtin_integrations()
     elif name in ("upgrade", "update-self", "self-update"):
         from .integrations import builtin_upgrade
-        builtin_upgrade(dry_run=dry_run)
+        return builtin_upgrade(dry_run=dry_run)
     elif name == "irq-top":
         from .system import builtin_irq_top
         builtin_irq_top()

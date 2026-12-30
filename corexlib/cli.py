@@ -456,8 +456,7 @@ def main():
     # Automated Repository Updater
     if parsed.command in ("upgrade", "update-self", "self-update"):
         from .integrations import builtin_upgrade
-        builtin_upgrade(dry_run=parsed.dry_run)
-        sys.exit(0)
+        sys.exit(builtin_upgrade(dry_run=parsed.dry_run) or 0)
 
     if parsed.command == "__copy":
         from .platform_utils import copy_to_clipboard

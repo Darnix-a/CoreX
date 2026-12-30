@@ -124,19 +124,27 @@ def builtin_upgrade(dry_run: bool = False):
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
     except Exception as e:
         log_error(f"Git status check failed: {e}")
-        return
+        return 1
+
+    # The legacy macOS branch receives 4.0 once, then follows the unified main.
+    target_branch = "main" if branch == "macos-support" else branch
+    if branch == "HEAD":
+        log_error("Check out a branch before upgrading CoreX.")
+        return 1
+    if target_branch != branch:
+        log_info("The macOS branch is now part of main. Future updates come from origin/main.")
 
     print(f"  • Current Version:  {c_blue}{bld}v{VERSION}{rst} ({cur_commit} on {branch})")
-    print(f"  • Checking remote:  {dim}git fetch origin {branch}...{rst}")
+    print(f"  • Checking remote:  {dim}git fetch origin {target_branch}...{rst}")
 
     if dry_run:
-        print(f"\n  {c_yellow}{bld}[DRY-RUN]{rst} Would fetch and fast-forward pull from origin/{branch},")
+        print(f"\n  {c_yellow}{bld}[DRY-RUN]{rst} Would fetch and fast-forward pull from origin/{target_branch},")
         print(f"            rebuild configuration cache, update shell completions, and verify system doctor.\n")
         return
 
     try:
-        subprocess.run(["git", "fetch", "origin", branch], cwd=repo_dir, check=True, capture_output=True, timeout=15)
-        behind_count = int(subprocess.run(["git", "rev-list", f"HEAD..origin/{branch}", "--count"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip())
+        subprocess.run(["git", "fetch", "origin", f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}"], cwd=repo_dir, check=True, capture_output=True, timeout=15)
+        behind_count = int(subprocess.run(["git", "rev-list", f"HEAD..origin/{target_branch}", "--count"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip())
 
         if behind_count == 0:
             print(f"\n  {c_green}{bld}✔ CoreX is already on the latest commit!{rst} ({cur_commit})\n")
@@ -144,8 +152,8 @@ def builtin_upgrade(dry_run: bool = False):
             return
 
         print(f"  • Updates found:    {c_yellow}{bld}{behind_count} new commit(s) available.{rst}")
-        print(f"  • Pulling changes:  {dim}git pull --ff-only origin {branch}...{rst}")
-        subprocess.run(["git", "pull", "--ff-only", "origin", branch], cwd=repo_dir, capture_output=True, text=True, check=True)
+        print(f"  • Pulling changes:  {dim}git pull --ff-only origin {target_branch}...{rst}")
+        subprocess.run(["git", "pull", "--ff-only", "origin", target_branch], cwd=repo_dir, capture_output=True, text=True, check=True)
         new_commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, capture_output=True, text=True, check=True).stdout.strip()
 
         invalidate_config_cache()
@@ -160,12 +168,14 @@ def builtin_upgrade(dry_run: bool = False):
         print(f"\n  {c_green}{bld}✔ CoreX successfully updated to commit {new_commit}!{rst}")
         print(f"  • Doctor check:     {dim}Running verification...{rst}")
         doc_res = subprocess.run([str(repo_dir / "corex"), "doctor", "--dry-run"], capture_output=True, text=True)
-        if doc_res.returncode == 0 and "100.0%" in doc_res.stdout:
-            print(f"  • Catalog Status:   {c_green}✔ 100% Operational{rst}\n")
+        if doc_res.returncode == 0 and "100% Clean & Valid" in doc_res.stdout:
+            print(f"  • Catalog Status:   {c_green}✔ Catalog syntax valid{rst}\n")
         else:
             print(f"  • Catalog Status:   {c_yellow}Review 'cx doctor' for details{rst}\n")
 
     except subprocess.CalledProcessError as e:
         log_error(f"Update failed during git command: {e.stderr or e}")
+        return 1
     except Exception as e:
         log_error(f"Unexpected error during upgrade: {e}")
+        return 1

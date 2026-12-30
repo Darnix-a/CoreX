@@ -153,7 +153,7 @@ The test suite includes catalog parity, CLI behavior, config migrations, backgro
 
 ## Updating or removing CoreX
 
-From a Git checkout, `cx upgrade` pulls updates, refreshes completions and checks the catalog. Preview it with `cx upgrade --dry-run`.
+From a Git checkout, `cx upgrade` pulls updates, refreshes completions and checks the catalog. Preview it with `cx upgrade --dry-run`. The old `macos-support` branch is retained for existing installations; once updated to 4.0, CoreX fetches future updates from `main`.
 
 To uninstall:
 
