@@ -472,12 +472,12 @@ deps = ["ps", "fzf"]
 
 [commands.bg]
 category = "System Architecture & BTRFS Snapshotting"
-description = "Interactive background daemon & transient systemd unit manager"
+description = "List, inspect, restart, and stop CoreX background jobs"
 command = "cx __builtin bg"
-preview_cmd = "systemctl --user list-units 'corex-*' --no-legend 2>/dev/null || echo 'No active background units'"
+preview_cmd = "cx bg list"
 requires_sudo = false
 confirm = false
-deps = ["systemctl"]
+deps = []
 
 # ==============================================================================
 # 5. NETWORK, VPN & REMOTE INFRASTRUCTURE (@net, @vpn)

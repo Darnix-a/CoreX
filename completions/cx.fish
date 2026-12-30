@@ -63,7 +63,7 @@ complete -c cx -n '__fish_use_subcommand' -a 'service-fail' -d 'List all failed 
 complete -c cx -n '__fish_use_subcommand' -a 'journal-vacuum' -d 'Trim systemd logs to under 200MB'
 complete -c cx -n '__fish_use_subcommand' -a 'boot-analyze' -d 'Profile kernel and userspace boot duration via systemd-analyze blame'
 complete -c cx -n '__fish_use_subcommand' -a 'proc' -d 'Deep process forensics inspector, memory breakdown & signal manager'
-complete -c cx -n '__fish_use_subcommand' -a 'bg' -d 'Interactive background daemon & transient systemd unit manager'
+complete -c cx -n '__fish_use_subcommand' -a 'bg' -d 'List, inspect, restart, and stop CoreX background jobs'
 complete -c cx -n '__fish_use_subcommand' -a 'my-ip' -d 'Detailed ANSI card showing Public IP, Local IP, Gateway, ISP, and Geo-coordinates'
 complete -c cx -n '__fish_use_subcommand' -a 'vpn-up' -d 'Interactive fzf selector for WireGuard/OpenVPN/Proton configuration profiles'
 complete -c cx -n '__fish_use_subcommand' -a 'vpn-down' -d 'Clean disconnect and DNS leak prevention restore'
@@ -199,4 +199,5 @@ complete -c cx -n '__fish_use_subcommand' -a 'export' -d 'Export user configurat
 complete -c cx -n '__fish_use_subcommand' -a 'import' -d 'Restore and synchronize configuration and pinned favorites from a profile JSON'
 complete -c cx -n '__fish_use_subcommand' -a 'integrations' -d 'Display ready-to-paste floating window rules & keybindings for Hyprland, Sway, and i3'
 complete -c cx -n '__fish_use_subcommand' -a 'upgrade' -d 'Automated git synchronization, completion refresh, and system doctor audit'
+complete -c cx -n '__fish_use_subcommand' -a install-desktop -d 'Install desktop launcher'
 complete -c corex -w cx

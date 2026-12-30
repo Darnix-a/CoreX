@@ -2,14 +2,14 @@
 """
 CoreX (cx) - 150+ Operational Action Workstation Engine & Terminal Launcher
 Phase 3 Enterprise Edition with @category fuzzy filtering, hotkeys, and --bg daemon runner.
-Engineered for modern Linux power users (CachyOS/Arch, Hyprland, Fish/Bash/Zsh,
-Nvidia GPU, BTRFS/Snapper, Dev & AI workflows).
+For Linux and macOS workstations.
 """
 
 import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -19,9 +19,26 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+IS_MACOS = sys.platform == "darwin"
+COREX_EXECUTABLE = Path(__file__).resolve()
+SOURCE_DIR = COREX_EXECUTABLE.parent
+ACTION_SHELL = "/bin/bash"
+if IS_MACOS:
+    import corex_macos
+
 VERSION = "3.3.0"
+CACHE_SCHEMA = 4
 CONFIG_FILE = Path.home() / ".config" / "corex" / "config.toml"
-DEFAULT_CONFIG_TEMPLATE = Path(__file__).resolve().parent / "config.default.toml"
+DEFAULT_CONFIG_TEMPLATE = next(
+    (path for path in (
+        SOURCE_DIR / "config.default.toml",
+        SOURCE_DIR.parent / "share/corex/config.default.toml",
+        SOURCE_DIR.parent.parent / "share/corex/config.default.toml",
+    ) if path.is_file()),
+    Path("/usr/share/corex/config.default.toml"),
+)
+MACOS_CONFIG_TEMPLATE = SOURCE_DIR / "config.macos.toml"
+MAC_CLIPBOARD_FILE = Path.home() / ".local" / "share" / "corex" / "clipboard.json"
 CONFIG_CACHE_FILE = Path.home() / ".cache" / "corex" / "config_cache.pickle"
 NOTES_DIR = Path.home() / ".local" / "share" / "corex" / "notes"
 TODO_FILE = Path.home() / ".local" / "share" / "corex" / "todo.json"
@@ -135,6 +152,17 @@ COMMAND_ALIASES: Dict[str, str] = {
     "type": "type-test",
     "zen": "quote",
     "cmatrix": "matrix",
+    "background": "bg", "units": "bg", "daemons": "bg",
+    "custom-commands": "custom", "list-custom": "custom",
+    "np": "now-playing", "speed-check": "speedtest", "tree": "bonsai",
+    "upload": "share", "paste": "share", "disk": "disks", "df": "disks",
+    "sound-test": "audio-test", "thermals": "sensors", "palette": "colors", "colortest": "colors",
+    "wlan": "wifi", "wifi-manager": "wifi", "wifi-scan": "wifi",
+    "process": "proc", "procs": "proc", "ps-inspect": "proc",
+    "mediainfo": "media-info", "media": "media-info", "ffprobe-info": "media-info",
+    "top": "stats", "telemetry": "stats", "search": "find", "lookup": "find",
+    "wm": "integrations", "hyprland": "integrations", "sway": "integrations", "i3": "integrations",
+    "update-self": "upgrade", "self-update": "upgrade",
 }
 
 REVERSE_COMMAND_ALIASES: Dict[str, List[str]] = {}
@@ -461,10 +489,7 @@ def get_fzf_theme_colors() -> str:
 def set_config_theme(theme_name: str, config_path: Optional[Path] = None) -> bool:
     path = config_path or CONFIG_FILE
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f'[general]\ntheme = "{theme_name}"\n\n[commands]\n', encoding="utf-8")
-        invalidate_config_cache()
-        return True
+        initialize_user_config(path)
 
     text = path.read_text(encoding="utf-8")
     if re.search(r'^\s*theme\s*=\s*["\'].*?["\']', text, flags=re.MULTILINE):
@@ -539,6 +564,7 @@ class CommandSpec:
         "requires_sudo",
         "confirm",
         "deps",
+        "unavailable",
     )
 
     def __init__(
@@ -551,6 +577,7 @@ class CommandSpec:
         requires_sudo: bool = False,
         confirm: bool = False,
         deps: Optional[List[str]] = None,
+        unavailable: str = "",
     ):
         self.id = id
         self.category = category
@@ -560,6 +587,7 @@ class CommandSpec:
         self.requires_sudo = requires_sudo
         self.confirm = confirm
         self.deps = deps if deps is not None else []
+        self.unavailable = unavailable
 
 
 class CoreXConfig:
@@ -582,45 +610,68 @@ class CoreXConfig:
         self.ollama_model: str = "qwen2.5-coder:1.5b"
         self.ollama_auto_boot: bool = True
         self.commands: Dict[str, CommandSpec] = {}
+        self.source_path: Optional[Path] = None
+        self.action_overrides: Dict[str, Any] = {}
+        self.disabled_actions = set()
+        self.default_actions = set()
+        self.setting_overrides: Dict[str, Any] = {}
 
 
-def get_default_config_path() -> Optional[Path]:
-    """Finds the built-in base configuration template path."""
-    candidates = [
-        DEFAULT_CONFIG_TEMPLATE,
-        Path(__file__).resolve().parent / "config.default.toml",
-        Path("/usr/share/corex/config.default.toml"),
-        Path("/usr/local/share/corex/config.default.toml"),
-        Path.home() / ".local" / "share" / "corex" / "config.default.toml",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
+def initialize_user_config(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write("# CoreX user overrides. Built-in actions are loaded automatically.\n"
+                         "# Set disabled = true in an action table to hide it.\n\n"
+                         "[general]\n\n[commands]\n")
+    except FileExistsError:
+        pass
+
+
+def read_config_toml(path: Path) -> Dict[str, Any]:
+    import tomllib
+
+    try:
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log_warn(f"Could not read {path}: {exc}")
+        return {}
+
+
+def changed_fields(defaults, overrides):
+    return {key: value for key, value in overrides.items() if value != defaults.get(key)}
+
+
+def action_disabled(definition):
+    return str(definition.get("disabled", False)).lower() in ("true", "1", "yes")
 
 
 def load_config(custom_path: Optional[Path] = None, ignore_cache: bool = False) -> CoreXConfig:
-    user_config_path = custom_path or CONFIG_FILE
-    default_path = get_default_config_path()
+    path = custom_path or CONFIG_FILE
+    if not path.exists():
+        try:
+            initialize_user_config(path)
+        except OSError as exc:
+            log_warn(f"Could not initialize {path}: {exc}")
 
-    user_stat = user_config_path.stat() if user_config_path.exists() else None
-    tmpl_stat = default_path.stat() if default_path and default_path.exists() else None
+    def stamp(file):
+        try:
+            stats = file.stat()
+            return str(file), stats.st_mtime_ns, stats.st_size
+        except FileNotFoundError:
+            return None
 
-    # Fast binary cache path (sub-1ms cold starts)
+    cache_key = (VERSION, CACHE_SCHEMA, sys.platform, stamp(path), stamp(DEFAULT_CONFIG_TEMPLATE),
+                 stamp(MACOS_CONFIG_TEMPLATE) if IS_MACOS else None)
     if not ignore_cache and custom_path is None and CONFIG_CACHE_FILE.exists():
         try:
             import pickle
-            with open(CONFIG_CACHE_FILE, "rb") as cf:
-                cache_meta = pickle.load(cf)
-            if (
-                cache_meta.get("version") == VERSION
-                and cache_meta.get("user_mtime") == (user_stat.st_mtime if user_stat else None)
-                and cache_meta.get("user_size") == (user_stat.st_size if user_stat else None)
-                and cache_meta.get("tmpl_mtime") == (tmpl_stat.st_mtime if tmpl_stat else None)
-                and cache_meta.get("tmpl_size") == (tmpl_stat.st_size if tmpl_stat else None)
-            ):
-                cached_cfg = cache_meta["cfg"]
-                cached_cfg.config_path = user_config_path.resolve()
+            with CONFIG_CACHE_FILE.open("rb") as handle:
+                key, cached_cfg = pickle.load(handle)
+            if key == cache_key:
                 if cached_cfg.color:
                     apply_theme(cached_cfg.theme)
                 return cached_cfg
@@ -628,183 +679,85 @@ def load_config(custom_path: Optional[Path] = None, ignore_cache: bool = False) 
             pass
 
     cfg = CoreXConfig()
-    cfg.config_path = user_config_path.resolve()
+    cfg.source_path = custom_path.resolve() if custom_path else None
+    defaults = read_config_toml(DEFAULT_CONFIG_TEMPLATE)
+    user_data = read_config_toml(path) if path.resolve() != DEFAULT_CONFIG_TEMPLATE.resolve() else {}
+    data = {}
+    for section in ("general", "ai"):
+        stock = defaults.get(section, {})
+        user = user_data.get(section, {})
+        data[section] = {**stock, **user}
+        diff = changed_fields(stock, user)
+        if diff:
+            cfg.setting_overrides[section] = diff
     try:
-        import tomllib
-
-        # 1. Layer 1: Load built-in defaults first (base catalog)
-        if default_path and default_path.exists():
-            try:
-                with open(default_path, "rb") as df:
-                    default_data = tomllib.load(df)
-
-                def_gen = default_data.get("general", {})
-                cfg.editor = def_gen.get("editor", "")
-                cfg.notes_dir = Path(os.path.expanduser(def_gen.get("notes_dir", str(NOTES_DIR))))
-                cfg.todo_file = Path(os.path.expanduser(def_gen.get("todo_file", str(TODO_FILE))))
-                cfg.color = def_gen.get("color", True)
-                cfg.theme = str(def_gen.get("theme", "catppuccin-mocha")).strip()
-
-                def_ai = default_data.get("ai", {})
-                cfg.comfyui_path = Path(os.path.expanduser(def_ai.get("comfyui_path", "~/ComfyUI")))
-                cfg.comfyui_venv = def_ai.get("comfyui_venv", "venv")
-                cfg.comfyui_port = int(def_ai.get("comfyui_port", 8188))
-                cfg.comfyui_host = str(def_ai.get("comfyui_host", "127.0.0.1"))
-                cfg.vram_high_threshold_mb = int(def_ai.get("vram_high_threshold_mb", 8192))
-                cfg.vram_low_threshold_mb = int(def_ai.get("vram_low_threshold_mb", 4096))
-                cfg.comfyui_extra_flags = list(def_ai.get("comfyui_extra_flags", ["--preview-method", "auto"]))
-                cfg.comfyui_auto_browser = def_ai.get("comfyui_auto_browser", True)
-                cfg.comfyui_notify = def_ai.get("comfyui_notify", True)
-                cfg.ollama_url = def_ai.get("ollama_url", "http://127.0.0.1:11434")
-                cfg.ollama_model = str(def_ai.get("model", "qwen2.5-coder:1.5b"))
-                cfg.ollama_auto_boot = bool(def_ai.get("auto_boot", True))
-
-                for cid, cdef in default_data.get("commands", {}).items():
-                    cfg.commands[cid] = CommandSpec(
-                        id=cid,
-                        category=cdef.get("category", "General"),
-                        description=cdef.get("description", ""),
-                        command=cdef.get("command", ""),
-                        preview_cmd=cdef.get("preview_cmd", ""),
-                        requires_sudo=bool(cdef.get("requires_sudo", False)),
-                        confirm=bool(cdef.get("confirm", False)),
-                        deps=list(cdef.get("deps", [])),
-                    )
-            except Exception as e:
-                log_warn(f"Failed parsing default config ({default_path}): {e}")
-
-        # 2. If user config does not exist, initialize lightweight starter config
-        if not user_config_path.exists():
-            try:
-                user_config_path.parent.mkdir(parents=True, exist_ok=True)
-                starter_toml = (
-                    "# CoreX (cx) User Configuration & Overrides\n"
-                    "# Location: ~/.config/corex/config.toml\n"
-                    "# Built-in defaults are automatically loaded. Add custom commands,\n"
-                    "# setting overrides, or use 'disabled = true' to disable built-in actions.\n\n"
-                    "[general]\n"
-                    f'theme = "{cfg.theme}"\n\n'
-                    "[commands]\n"
-                )
-                user_config_path.write_text(starter_toml, encoding="utf-8")
-                user_stat = user_config_path.stat()
-            except Exception:
-                pass
-
-        # 3. Layer 2: Deep-merge user overrides on top of defaults
-        if user_config_path.exists() and (default_path is None or user_config_path != default_path):
-            try:
-                with open(user_config_path, "rb") as uf:
-                    user_data = tomllib.load(uf)
-
-                u_gen = user_data.get("general", {})
-                if "editor" in u_gen:
-                    cfg.editor = u_gen["editor"]
-                if "notes_dir" in u_gen:
-                    cfg.notes_dir = Path(os.path.expanduser(u_gen["notes_dir"]))
-                if "todo_file" in u_gen:
-                    cfg.todo_file = Path(os.path.expanduser(u_gen["todo_file"]))
-                if "color" in u_gen:
-                    cfg.color = bool(u_gen["color"])
-                if "theme" in u_gen:
-                    cfg.theme = str(u_gen["theme"]).strip()
-
-                u_ai = user_data.get("ai", {})
-                if "comfyui_path" in u_ai:
-                    cfg.comfyui_path = Path(os.path.expanduser(u_ai["comfyui_path"]))
-                if "comfyui_venv" in u_ai:
-                    cfg.comfyui_venv = u_ai["comfyui_venv"]
-                if "comfyui_port" in u_ai:
-                    cfg.comfyui_port = int(u_ai["comfyui_port"])
-                if "comfyui_host" in u_ai:
-                    cfg.comfyui_host = str(u_ai["comfyui_host"])
-                if "vram_high_threshold_mb" in u_ai:
-                    cfg.vram_high_threshold_mb = int(u_ai["vram_high_threshold_mb"])
-                if "vram_low_threshold_mb" in u_ai:
-                    cfg.vram_low_threshold_mb = int(u_ai["vram_low_threshold_mb"])
-                if "comfyui_extra_flags" in u_ai:
-                    cfg.comfyui_extra_flags = list(u_ai["comfyui_extra_flags"])
-                if "comfyui_auto_browser" in u_ai:
-                    cfg.comfyui_auto_browser = bool(u_ai["comfyui_auto_browser"])
-                if "comfyui_notify" in u_ai:
-                    cfg.comfyui_notify = bool(u_ai["comfyui_notify"])
-                if "ollama_url" in u_ai:
-                    cfg.ollama_url = str(u_ai["ollama_url"])
-                if "model" in u_ai:
-                    cfg.ollama_model = str(u_ai["model"])
-                elif "ollama_model" in u_ai:
-                    cfg.ollama_model = str(u_ai["ollama_model"])
-                if "auto_boot" in u_ai:
-                    cfg.ollama_auto_boot = bool(u_ai["auto_boot"])
-                elif "ollama_auto_boot" in u_ai:
-                    cfg.ollama_auto_boot = bool(u_ai["ollama_auto_boot"])
-
-                # Command overrides & extensions
-                for cid, cdef in user_data.get("commands", {}).items():
-                    # Check for disabled flag
-                    is_dis = cdef.get("disabled", False)
-                    if is_dis is True or str(is_dis).lower() in ("true", "1", "yes"):
-                        if cid in cfg.commands:
-                            del cfg.commands[cid]
-                        continue
-
-                    if cid in cfg.commands:
-                        # Override existing built-in command properties
-                        spec = cfg.commands[cid]
-                        if "category" in cdef:
-                            spec.category = cdef["category"]
-                        if "description" in cdef:
-                            spec.description = cdef["description"]
-                        if "command" in cdef:
-                            spec.command = cdef["command"]
-                        if "preview_cmd" in cdef:
-                            spec.preview_cmd = cdef["preview_cmd"]
-                        if "requires_sudo" in cdef:
-                            spec.requires_sudo = bool(cdef["requires_sudo"])
-                        if "confirm" in cdef:
-                            spec.confirm = bool(cdef["confirm"])
-                        if "deps" in cdef:
-                            spec.deps = list(cdef["deps"])
-                    else:
-                        # Append new custom user command
-                        cfg.commands[cid] = CommandSpec(
-                            id=cid,
-                            category=cdef.get("category", "Custom Actions"),
-                            description=cdef.get("description", ""),
-                            command=cdef.get("command", ""),
-                            preview_cmd=cdef.get("preview_cmd", ""),
-                            requires_sudo=bool(cdef.get("requires_sudo", False)),
-                            confirm=bool(cdef.get("confirm", False)),
-                            deps=list(cdef.get("deps", [])),
-                        )
-            except Exception as e:
-                log_warn(f"User config parse warning ({user_config_path}): {e}")
-
+        gen = data.get("general", {})
+        cfg.editor = gen.get("editor", "")
+        cfg.notes_dir = Path(os.path.expanduser(gen.get("notes_dir", str(NOTES_DIR))))
+        cfg.todo_file = Path(os.path.expanduser(gen.get("todo_file", str(TODO_FILE))))
+        cfg.color = gen.get("color", True)
+        cfg.theme = str(gen.get("theme", "catppuccin-mocha")).strip()
         if cfg.color:
             apply_theme(cfg.theme)
 
-        # Save to fast binary cache
+        ai = data.get("ai", {})
+        cfg.comfyui_path = Path(os.path.expanduser(ai.get("comfyui_path", "~/ComfyUI")))
+        cfg.comfyui_venv = ai.get("comfyui_venv", "venv")
+        cfg.comfyui_port = int(ai.get("comfyui_port", 8188))
+        cfg.comfyui_host = str(ai.get("comfyui_host", "127.0.0.1"))
+        cfg.vram_high_threshold_mb = int(ai.get("vram_high_threshold_mb", 8192))
+        cfg.vram_low_threshold_mb = int(ai.get("vram_low_threshold_mb", 4096))
+        cfg.comfyui_extra_flags = ai.get("comfyui_extra_flags", ["--preview-method", "auto"])
+        cfg.comfyui_auto_browser = ai.get("comfyui_auto_browser", True)
+        cfg.comfyui_notify = ai.get("comfyui_notify", True)
+        cfg.ollama_url = ai.get("ollama_url", "http://127.0.0.1:11434")
+        cfg.ollama_model = str(ai.get("model", "qwen2.5-coder:1.5b"))
+        cfg.ollama_auto_boot = bool(ai.get("auto_boot", True))
+
+        raw_cmds = user_data.get("commands", {})
+        default_cmds = defaults.get("commands", {})
+        cfg.default_actions = set(default_cmds)
+        macos_commands = read_config_toml(MACOS_CONFIG_TEMPLATE).get("commands", {}) if IS_MACOS else {}
+
+        for cid, definition in {**default_cmds, **raw_cmds}.items():
+            stock = default_cmds.get(cid, {})
+            overrides = changed_fields(stock, raw_cmds.get(cid, {}))
+            if overrides:
+                cfg.action_overrides[cid] = overrides
+            platform = macos_commands.get(cid, {}) if IS_MACOS and "command" not in overrides else {}
+            cdef = {**stock, **platform, **overrides}
+            if IS_MACOS:
+                local_platform = definition.get("macos", {})
+                if "command" in local_platform:
+                    cdef.pop("unavailable", None)
+                cdef.update(local_platform)
+            if action_disabled(cdef):
+                cfg.disabled_actions.add(cid)
+                continue
+            cfg.commands[cid] = CommandSpec(
+                id=cid,
+                category=cdef.get("category", "General"),
+                description=cdef.get("description", ""),
+                command=cdef.get("command", ""),
+                preview_cmd=cdef.get("preview_cmd", ""),
+                requires_sudo=bool(cdef.get("requires_sudo", False)),
+                confirm=bool(cdef.get("confirm", False)),
+                deps=list(cdef.get("deps", [])),
+                unavailable=cdef.get("unavailable", ""),
+            )
+
+        # Save to fast cache
         if custom_path is None:
             try:
                 import pickle
                 CONFIG_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                u_stat = user_config_path.stat() if user_config_path.exists() else None
-                t_stat = default_path.stat() if default_path and default_path.exists() else None
-                cache_meta = {
-                    "version": VERSION,
-                    "user_mtime": u_stat.st_mtime if u_stat else None,
-                    "user_size": u_stat.st_size if u_stat else None,
-                    "tmpl_mtime": t_stat.st_mtime if t_stat else None,
-                    "tmpl_size": t_stat.st_size if t_stat else None,
-                    "cfg": cfg,
-                }
-                with open(CONFIG_CACHE_FILE, "wb") as cf:
-                    pickle.dump(cache_meta, cf, protocol=pickle.HIGHEST_PROTOCOL)
+                with CONFIG_CACHE_FILE.open("wb") as handle:
+                    pickle.dump((cache_key, cfg), handle, protocol=pickle.HIGHEST_PROTOCOL)
             except Exception:
                 pass
 
     except Exception as e:
-        log_warn(f"Config load error: {e}")
+        log_warn(f"Config parse warning ({path}): {e}")
 
     return cfg
 
@@ -830,6 +783,12 @@ def detect_package_manager() -> Tuple[Optional[str], Optional[str], Optional[str
     (pm_name, install_cmd_prefix, update_cmd, distro_family)
     Supports Arch, Debian/Ubuntu, Fedora/RHEL, openSUSE, Alpine, Void.
     """
+    if IS_MACOS:
+        brew = shutil.which("brew")
+        if brew:
+            brew = shlex.quote(brew)
+            return "brew", f"{brew} install", f"{brew} update && {brew} upgrade", "macos"
+        return None, None, None, "macos"
     if shutil.which("paru"):
         return "paru", "paru -Sy --needed", "paru -Syu", "arch"
     if shutil.which("yay"):
@@ -853,10 +812,26 @@ def detect_package_manager() -> Tuple[Optional[str], Optional[str], Optional[str
     return None, None, None, "unknown"
 
 
-def get_package_map(distro: str = "") -> Dict[str, str]:
+def get_package_map(distro: str = "") -> Dict[str, Optional[str]]:
     """Returns mapping from binary name to package name tailored to the target distribution."""
     if not distro:
         _, _, _, distro = detect_package_manager()
+
+    if distro == "macos":
+        return {
+            "aria2c": "aria2", "brew": None, "docker": "docker", "ffprobe": "ffmpeg",
+            "python3": "python", "qrencode": "qrencode", "smartctl": "smartmontools",
+            "sqlite3": "sqlite", "vulkaninfo": "vulkan-tools", "wg": "wireguard-tools",
+            "wg-quick": "wireguard-tools", "zbarimg": "zbar",
+            "afconvert": None, "afplay": None, "arp": None, "crontab": None, "diskutil": None,
+            "dscacheutil": None, "ifconfig": None, "ioreg": None, "launchctl": None,
+            "log": None, "lsof": None, "md5": None, "memory_pressure": None,
+            "ndp": None, "netstat": None, "nettop": None, "networksetup": None,
+            "open": None, "osascript": None, "pbcopy": None, "pbpaste": None,
+            "pfctl": None, "pmset": None, "powermetrics": None, "route": None,
+            "screencapture": None, "sysctl": None, "system_profiler": None, "tmutil": None,
+            "vm_stat": None, "xcrun": None, "zprint": None,
+        }
 
     return {
         "aria2c": "aria2",
@@ -923,6 +898,11 @@ def get_install_hint(pkg: str) -> str:
     _, inst, _, distro = detect_package_manager()
     pkg_map = get_package_map(distro)
     actual_pkg = pkg_map.get(pkg, pkg)
+    if actual_pkg is None:
+        return {
+            "brew": "Install Homebrew from https://brew.sh",
+            "xcrun": "Install the Xcode Command Line Tools with xcode-select --install",
+        }.get(pkg, f"{pkg} ships with macOS")
     if inst:
         return f"{inst} {actual_pkg}"
     return f"Install {actual_pkg} via your package manager"
@@ -944,12 +924,15 @@ def run_fzf(
         log_error(f"'fzf' is required for interactive navigation. Run: {get_install_hint('fzf')}")
         return []
 
-    if not sys.stdin.isatty() and not os.isatty(0):
+    if not sys.stdin.isatty():
+        if extra_args and any(arg.startswith("--expect") for arg in extra_args):
+            return ["", items[0]] if items else []
         return [items[0]] if items else []
 
     fzf_args = [
         "fzf",
         "--ansi",
+        f"--with-shell={ACTION_SHELL} -c",
         f"--prompt={prompt}",
         "--height=85%",
         "--layout=reverse",
@@ -999,21 +982,91 @@ def run_fzf(
         return []
 
 
+def clipboard_commands():
+    if IS_MACOS:
+        return [["pbcopy"]]
+    return [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b"]]
+
+
+def save_mac_clipboard(text: str):
+    import tempfile
+
+    if not text or len(text) > 65536:
+        return
+    try:
+        entries = json.loads(MAC_CLIPBOARD_FILE.read_text())
+    except (OSError, ValueError):
+        entries = []
+    try:
+        MAC_CLIPBOARD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=MAC_CLIPBOARD_FILE.parent, delete=False) as handle:
+            pending = Path(handle.name)
+            try:
+                json.dump([text] + [entry for entry in entries[:50] if entry != text][:49], handle)
+                handle.flush()
+                pending.replace(MAC_CLIPBOARD_FILE)
+            finally:
+                pending.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def copy_to_clipboard(text: str) -> bool:
-    """Copies text to system clipboard using wl-copy (Wayland) or xclip (X11)."""
-    if shutil.which("wl-copy"):
-        try:
-            subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=True, timeout=2.0)
+    for cmd in clipboard_commands():
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=2.0)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if IS_MACOS:
+                save_mac_clipboard(text)
             return True
-        except Exception:
-            pass
-    if shutil.which("xclip"):
-        try:
-            subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode("utf-8"), check=True, timeout=2.0)
-            return True
-        except Exception:
-            pass
     return False
+
+
+def send_notification(title: str, message: str):
+    if IS_MACOS:
+        subprocess.run(
+            ["osascript", "-e", "on run argv", "-e",
+             "display notification (item 2 of argv) with title (item 1 of argv)",
+             "-e", "end run", title, message], check=False,
+        )
+    elif shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "CoreX", title, message], check=False)
+
+
+def uptime_seconds() -> Optional[float]:
+    if IS_MACOS:
+        return corex_macos.uptime_seconds()
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def os_name() -> str:
+    if IS_MACOS:
+        return f"macOS {corex_macos.output('sw_vers', '-productVersion')}".strip()
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "Linux"
+
+
+def self_command(config_path: Optional[Path] = None) -> str:
+    args = [sys.executable, str(COREX_EXECUTABLE)]
+    if config_path:
+        args += ["--config", str(config_path)]
+    return shlex.join(args)
+
+
+def open_url(url: str):
+    opener = shutil.which("open" if IS_MACOS else "xdg-open")
+    if opener:
+        subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ---------------------------------------------------------------------------
@@ -1046,7 +1099,7 @@ def builtin_comfy_boot(cfg: CoreXConfig, dry_run: bool = False, extra_args: Opti
             url = f"http://{cfg.comfyui_host}:{cfg.comfyui_port}"
             log_success(f"ComfyUI is ALREADY ACTIVE on {url}!")
             if not dry_run and cfg.comfyui_auto_browser:
-                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                open_url(url)
             return
         except (ConnectionRefusedError, TimeoutError, OSError):
             pass
@@ -1063,7 +1116,7 @@ def builtin_comfy_boot(cfg: CoreXConfig, dry_run: bool = False, extra_args: Opti
         return
 
     python_bin = sys.executable
-    for v in ["venv", ".venv", "env"]:
+    for v in [cfg.comfyui_venv, "venv", ".venv", "env"]:
         p = comfy_dir / v / "bin" / "python"
         if p.exists() and os.access(p, os.X_OK):
             python_bin = str(p)
@@ -1080,9 +1133,12 @@ def builtin_comfy_boot(cfg: CoreXConfig, dry_run: bool = False, extra_args: Opti
         log_step("Memory Profile", f"{Style.GREEN}{vram_flag}{Style.RESET}")
 
     env = os.environ.copy()
-    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-
-    cmd = [python_bin, "main.py", "--listen", cfg.comfyui_host, "--port", str(cfg.comfyui_port), vram_flag]
+    cmd = [python_bin, "main.py", "--listen", cfg.comfyui_host, "--port", str(cfg.comfyui_port)]
+    if IS_MACOS:
+        env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    else:
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        cmd.append(vram_flag)
     cmd.extend(cfg.comfyui_extra_flags)
     if extra_args:
         cmd.extend(extra_args)
@@ -1093,11 +1149,11 @@ def builtin_comfy_boot(cfg: CoreXConfig, dry_run: bool = False, extra_args: Opti
         return
 
     url = f"http://{cfg.comfyui_host}:{cfg.comfyui_port}"
-    if cfg.comfyui_notify and shutil.which("notify-send"):
-        subprocess.run(["notify-send", "CoreX AI Launcher", f"Booting ComfyUI on {url}"], check=False)
+    if cfg.comfyui_notify:
+        send_notification("CoreX AI Launcher", f"Booting ComfyUI on {url}")
 
     if cfg.comfyui_auto_browser:
-        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        open_url(url)
 
     log_success(f"Launching ComfyUI server at {url} (Ctrl+C to stop)...")
     subprocess.run(cmd, cwd=comfy_dir, env=env)
@@ -1167,13 +1223,13 @@ def ensure_ollama_ready(cfg: CoreXConfig) -> Tuple[bool, str]:
         print(f" {Style.BOLD}Ollama was not found in your system PATH.{Style.RESET}")
         print(f" CoreX requires Ollama to run offline AI models locally.")
 
-        pm = "paru" if shutil.which("paru") else ("yay" if shutil.which("yay") else ("sudo pacman" if shutil.which("pacman") else None))
-        if not pm:
-            print(f" {Style.RED}No supported Arch package manager found. Install 'ollama' manually.{Style.RESET}")
+        pm, install_prefix, _, _ = detect_package_manager()
+        if not pm or not install_prefix:
+            print(f" {Style.RED}{get_install_hint('ollama')}.{Style.RESET}")
             print(box_footer(color=Style.YELLOW))
             return False, ""
 
-        install_cmd = f"{pm} -Sy --needed ollama"
+        install_cmd = f"{install_prefix} ollama"
         print(f" Automated install command: {Style.CYAN}{install_cmd}{Style.RESET}")
         print(box_footer(color=Style.YELLOW))
 
@@ -1336,22 +1392,10 @@ def builtin_ai_ask(query: Optional[str], cfg: CoreXConfig):
         return
 
     # Detect local system context
-    distro = "Linux"
-    try:
-        if Path("/etc/os-release").exists():
-            for line in Path("/etc/os-release").read_text().splitlines():
-                if line.startswith("PRETTY_NAME="):
-                    distro = line.split("=", 1)[1].strip().strip('"')
-                    break
-    except Exception:
-        pass
-
-    shell_name = os.environ.get("SHELL", "bash").split("/")[-1]
-    cwd = os.getcwd()
-    user = os.environ.get("USER", "user")
+    distro = os_name()
 
     system_prompt = (
-        f"You are CoreX AI, an elite, minimalist Linux terminal copilot and systems hacker. "
+        f"You are CoreX AI, a terminal copilot for the user’s operating system. "
         f"The user is running {distro}, shell: {shell_name}, user: {user}, cwd: {cwd}. "
         "Your task is to provide the exact, optimal terminal command to solve their request.\n"
         "Rules:\n"
@@ -1466,23 +1510,11 @@ def builtin_ai_ask(query: Optional[str], cfg: CoreXConfig):
         print(f"\n{Style.BOLD}Executing:{Style.RESET} {detected_cmd}\n")
         subprocess.run(detected_cmd, shell=True)
     elif action == "copy":
-        copied = False
-        if shutil.which("wl-copy"):
-            try:
-                subprocess.run(["wl-copy"], input=detected_cmd.encode("utf-8"), check=True, timeout=2.0)
-                copied = True
-            except Exception:
-                pass
-        if not copied and shutil.which("xclip"):
-            try:
-                subprocess.run(["xclip", "-selection", "clipboard"], input=detected_cmd.encode("utf-8"), check=True, timeout=2.0)
-                copied = True
-            except Exception:
-                pass
+        copied = copy_to_clipboard(detected_cmd)
         if copied:
             log_success("Command copied to system clipboard!")
         else:
-            log_warn("Clipboard utility (wl-copy or xclip) not found.")
+            log_warn("Could not copy to the system clipboard.")
     elif action == "edit":
         import tempfile
         ed = get_default_editor(cfg)
@@ -1512,6 +1544,16 @@ def get_hardware_profile() -> Dict[str, Any]:
         "ram_avail_mb": 0,
         "has_gpu": False,
     }
+
+    if IS_MACOS:
+        total, available = corex_macos.memory_mib()
+        apple_silicon = corex_macos.output("sysctl", "-n", "hw.optional.arm64") == "1"
+        profile.update(
+            gpu_name="Apple Silicon (Metal)" if apple_silicon else "Mac (CPU compatibility estimate)",
+            ram_total_mb=total, ram_avail_mb=available or 0,
+            has_gpu=apple_silicon, unified_memory=apple_silicon,
+        )
+        return profile
 
     # 1. Probe Nvidia GPU
     if shutil.which("nvidia-smi"):
@@ -1683,6 +1725,18 @@ def rate_model_compatibility(vram_req_mb: int, hw: Dict[str, Any]) -> Dict[str, 
     vram = hw.get("vram_total_mb", 0)
     ram = hw.get("ram_total_mb", 0)
 
+    if hw.get("unified_memory") and ram:
+        ratio = vram_req_mb / ram
+        fits = ratio <= 0.70
+        return {
+            "tier": "UNIFIED MEMORY" if fits else "MEMORY LIMITED",
+            "badge": "🟢 METAL" if fits else "🟠 TIGHT",
+            "color": Style.GREEN if fits else Style.YELLOW,
+            "fit": f"{ratio:.0%} of unified memory (estimate)",
+            "est_speed": "Varies by chip and model",
+            "note": "CPU and GPU share physical memory. Leave room for macOS, other apps and model context.",
+            "playable": fits,
+        }
     if vram > 0:
         ratio = vram_req_mb / vram
         if ratio <= 0.35:
@@ -1888,7 +1942,8 @@ def builtin_model_chooser(cfg: CoreXConfig, extra_args: Optional[List[str]] = No
 
     args = extra_args or []
 
-    ensure_ollama_ready(cfg)
+    if "--summary" not in args and "--list" not in args:
+        ensure_ollama_ready(cfg)
 
     hw = get_hardware_profile()
     api_url = cfg.ollama_url.rstrip("/")
@@ -1907,7 +1962,12 @@ def builtin_model_chooser(cfg: CoreXConfig, extra_args: Optional[List[str]] = No
 
     if "--summary" in args or "--list" in args:
         print(f"\n{box_header('AI HARDWARE TELEMETRY & MODEL COMPATIBILITY', color=Style.CYAN)}")
-        print(f" {Style.BOLD}GPU Hardware:{Style.RESET}     {hw['gpu_name']} ({hw['vram_total_mb']/1024:.1f} GB VRAM, {hw['vram_free_mb']/1024:.1f} GB Free)")
+        gpu_details = hw["gpu_name"]
+        if hw.get("unified_memory"):
+            gpu_details += " (unified memory)"
+        elif hw["vram_total_mb"]:
+            gpu_details += f" ({hw['vram_total_mb']/1024:.1f} GB VRAM, {hw['vram_free_mb']/1024:.1f} GB free)"
+        print(f" {Style.BOLD}GPU Hardware:{Style.RESET}     {gpu_details}")
         print(f" {Style.BOLD}System Memory:{Style.RESET}    {hw['ram_total_mb']/1024:.1f} GB Total ({hw['ram_avail_mb']/1024:.1f} GB Available)")
         print(f" {Style.BOLD}Active Copilot:{Style.RESET}   {Style.GREEN}{cfg.ollama_model}{Style.RESET}")
         print(f"{Style.DARK_GRAY}{'─' * 70}{Style.RESET}")
@@ -1962,8 +2022,8 @@ def builtin_model_chooser(cfg: CoreXConfig, extra_args: Optional[List[str]] = No
         line = f"{name:<24} {rating['badge']:<15} {tag:<12} {act_star} {m['disk_gb']:>4.1f} GB  {m['category']:<16} {m['desc']}"
         items.append(line)
 
-    self_exe = os.path.abspath(sys.argv[0])
-    preview_cmd = f"python3 '{self_exe}' __preview_model {{1}}"
+    self_exe = self_command()
+    preview_cmd = f"{self_exe} __preview_model {{1}}"
 
     header = (
         f"GPU: {hw['gpu_name']} ({hw['vram_total_mb']/1024:.1f} GB VRAM) | RAM: {hw['ram_total_mb']/1024:.1f} GB | Active: {cfg.ollama_model}\n"
@@ -2140,7 +2200,7 @@ def builtin_stream_yt(video: bool = False, query: Optional[str] = None, dry_run:
         "--delimiter=\t",
         "--with-nth=2,3,4",
         "--header=ENTER: Play Stream | CTRL-Y: Copy URL",
-        "--bind=ctrl-y:execute-silent(echo -n {1} | wl-copy || echo -n {1} | xclip -selection clipboard)",
+        f"--bind=ctrl-y:execute-silent({self_command()} __copy {{1}})",
     ]
 
     selected = run_fzf(fzf_items, prompt="stream > ", extra_args=extra)
@@ -2654,7 +2714,7 @@ def render_radio_preview(target: str, cfg: CoreXConfig):
     print(f"\n{div}")
     print(f"  {Style.BOLD}STREAM TELEMETRY & AUDIO ENGINE{Style.RESET}")
     print(f"  • Protocol:     Direct HTTPS/HTTP Icecast/Shoutcast Stream")
-    print(f"  • Playback:     mpv --no-video (PipeWire Low-Latency Audio)")
+    print(f"  • Playback:     mpv --no-video ({'Core Audio' if IS_MACOS else 'PipeWire'})")
     print(f"  • Metadata:     Real-Time ICY Demuxing & Track OSD")
 
     print(f"\n{div}")
@@ -2703,7 +2763,7 @@ def _play_radio_stream(st: Dict[str, Any]):
     print(f" Station:  {Style.BOLD}{st['name']}{Style.RESET}")
     print(f" Genre:    {st.get('genre', 'Music')}")
     print(f" URL:      {st['url']}")
-    print(f" Audio:    mpv --no-video (PipeWire Low-Latency)")
+    print(f" Audio:    mpv --no-video ({'Core Audio' if IS_MACOS else 'PipeWire'})")
     print(box_footer(color=Style.CYAN))
     log_step("Tuning in", f"Connecting to {st['name']}...")
 
@@ -2939,8 +2999,8 @@ def builtin_stream_radio(extra_args: Optional[List[str]] = None):
         line = f"{tag:<20} {s['name']:<30} {s['genre']:<24} {s['desc']}\t{s['url']}\t{s['name']}"
         items.append(line)
 
-    self_exe = os.path.abspath(sys.argv[0])
-    preview_cmd = f"python3 '{self_exe}' __preview_radio {{3}}"
+    self_exe = self_command()
+    preview_cmd = f"{self_exe} __preview_radio {{3}}"
 
     fzf_extra = ["--delimiter=\t", "--with-nth=1", "--expect=ctrl-y"]
     if query:
@@ -3064,8 +3124,30 @@ def get_now_playing() -> Optional[Dict[str, Any]]:
         except Exception:
             pass
 
-    # 2. Check playerctl (MPRIS: Spotify, Firefox, VLC, Amberol, etc.)
-    if shutil.which("playerctl"):
+    if IS_MACOS:
+        for app in ("Music", "Spotify"):
+            if not corex_macos.output("pgrep", "-x", app):
+                continue
+            script = f"""
+tell application "{app}"
+    if player state is stopped then return ""
+    set trackName to name of current track
+    set trackArtist to artist of current track
+    set trackAlbum to album of current track
+    return (player state as text) & linefeed & trackName & linefeed & trackArtist & linefeed & trackAlbum
+end tell
+"""
+            lines = corex_macos.output("osascript", "-e", script, timeout=4).split("\n", 3)
+            if len(lines) >= 3:
+                status, title, artist = lines[:3]
+                return {
+                    "source": f"macOS ({app})", "player": app, "artist": artist, "title": title,
+                    "album": lines[3] if len(lines) == 4 else "", "genre": "", "bitrate": "",
+                    "status": status.title(), "raw": f"{artist} - {title}" if artist else title,
+                }
+
+    # Check Linux MPRIS players via playerctl.
+    if not IS_MACOS and shutil.which("playerctl"):
         try:
             res = subprocess.run(
                 ["playerctl", "-a", "metadata", "--format", "{{status}}|{{playerName}}|{{artist}}|{{title}}|{{album}}"],
@@ -3122,8 +3204,8 @@ def builtin_now_playing(extra_args: Optional[List[str]] = None):
                         last_track = cur
                         status_sym = f"{Style.GREEN}▶{Style.RESET}" if info["status"] == "Playing" else f"{Style.YELLOW}⏸{Style.RESET}"
                         print(f" {status_sym} {Style.BOLD}{cur}{Style.RESET} {Style.DARK_GRAY}[{info['source']}]{Style.RESET}")
-                        if notify_mode and shutil.which("notify-send"):
-                            subprocess.run(["notify-send", "-a", "CoreX", "-i", "audio-headphones", "Now Playing", cur])
+                        if notify_mode:
+                            send_notification("Now Playing", cur)
                 time.sleep(2.0)
         except KeyboardInterrupt:
             print("\nExited track monitor.")
@@ -3134,7 +3216,7 @@ def builtin_now_playing(extra_args: Optional[List[str]] = None):
         if short_mode:
             print("No media playing")
         else:
-            log_warn("No active media streams detected (checked CoreX Radio, Spotify, Firefox, MPV, playerctl).")
+            log_warn("No supported active media streams detected.")
             print(f"  {Style.GRAY}Tip: Run {Style.BOLD}cx stream-radio{Style.RESET}{Style.GRAY} to tune into 48+ commercial-free streams!{Style.RESET}\n")
         return
 
@@ -3167,8 +3249,8 @@ def builtin_now_playing(extra_args: Optional[List[str]] = None):
         if copied:
             log_success(f"Track copied to clipboard: '{track_str}'")
 
-    if notify_mode and shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "CoreX", "-i", "audio-headphones", "Now Playing", track_str])
+    if notify_mode:
+        send_notification("Now Playing", track_str)
 
 
 def builtin_rip_audio(fmt: str = "flac", dry_run: bool = False):
@@ -3292,7 +3374,12 @@ def builtin_pw_volume():
 
 
 def builtin_fkill(filter_term: Optional[str] = None):
-    res = subprocess.run(["ps", "-eo", "pid,user,%cpu,%mem,stat,comm", "--sort=-%cpu"], capture_output=True, text=True)
+    if not sys.stdin.isatty():
+        log_error("Interactive process selection requires a terminal.")
+        return
+    ps_args = (["ps", "-Arc", "-o", "pid,user,%cpu,%mem,stat,comm"] if IS_MACOS else
+               ["ps", "-eo", "pid,user,%cpu,%mem,stat,comm", "--sort=-%cpu"])
+    res = subprocess.run(ps_args, capture_output=True, text=True)
     if res.returncode != 0:
         return
     lines = res.stdout.strip().splitlines()[1:]
@@ -3306,10 +3393,12 @@ def builtin_fkill(filter_term: Optional[str] = None):
             items.append(f"{pid:<8}\t{user:<10}\t{cpu:<6}%\t{mem:<6}%\t{stat:<5}\t{comm}")
 
     preview = "cat /proc/{1}/status 2>/dev/null | grep -E 'Name|State|VmSize|VmRSS|Threads' || echo 'Process terminated'"
+    if IS_MACOS:
+        preview = f"{self_command()} __preview_proc {{1}}"
     extra = [
         "--delimiter=\t",
         "--header=ENTER: SIGTERM (-15) | CTRL-X: SIGKILL (-9) | TAB: Multi-select",
-        "--bind=ctrl-x:execute(kill -9 {+1} 2>/dev/null)+reload(ps -eo pid,user,%cpu,%mem,stat,comm --sort=-%cpu | tail -n +2 | awk '{printf \"%-8s\\t%-10s\\t%-6s%%\\t%-6s%%\\t%-5s\\t%s\\n\", $1,$2,$3,$4,$5,$6}')",
+        "--bind=ctrl-x:execute(kill -9 {+1} 2>/dev/null)+reload(" + shlex.join(ps_args) + " | tail -n +2 | awk '{printf \"%-8s\\t%-10s\\t%-6s%%\\t%-6s%%\\t%-5s\\t%s\\n\", $1,$2,$3,$4,$5,$6}')",
     ]
     selected = run_fzf(items, prompt="fkill > ", preview_cmd=preview, multi=True, extra_args=extra)
     if not selected:
@@ -3693,20 +3782,7 @@ def builtin_url_short(target_url: Optional[str] = None):
         log_error("Failed to shorten URL. All shortening endpoints (TinyURL, Clck.ru, is.gd) were unreachable.")
         return
 
-    # Auto-copy to system clipboard
-    copied = False
-    if shutil.which("wl-copy"):
-        try:
-            subprocess.run(["wl-copy"], input=short_url.encode("utf-8"), check=True)
-            copied = True
-        except Exception:
-            pass
-    if not copied and shutil.which("xclip"):
-        try:
-            subprocess.run(["xclip", "-selection", "clipboard"], input=short_url.encode("utf-8"), check=True)
-            copied = True
-        except Exception:
-            pass
+    copied = copy_to_clipboard(short_url)
 
     print(f"\n{box_header('URL SHORTENER RESULT', color=Style.GREEN)}")
     print(f" {Style.BOLD}Original:{Style.RESET}   {Style.GRAY}{url}{Style.RESET}")
@@ -3717,6 +3793,9 @@ def builtin_url_short(target_url: Optional[str] = None):
 
 
 def builtin_port_audit():
+    if IS_MACOS:
+        builtin_mac_port_audit()
+        return
     res = subprocess.run(["ss", "-tulpn"], capture_output=True, text=True)
     if res.returncode != 0:
         log_error("ss command failed.")
@@ -3949,33 +4028,29 @@ def builtin_todo(cfg: CoreXConfig):
 
 def builtin_sys_info():
     uname = os.uname()
-    uptime_sec = 0
-    try:
-        with open("/proc/uptime") as f:
-            uptime_sec = float(f.readline().split()[0])
-    except Exception:
-        pass
-
-    hrs, rem = divmod(int(uptime_sec), 3600)
-    mins, _ = divmod(rem, 60)
-    days, hrs = divmod(hrs, 24)
-    up_str = f"{days}d {hrs}h {mins}m" if days > 0 else f"{hrs}h {mins}m"
-
-    distro_name = "Linux"
-    try:
-        if Path("/etc/os-release").exists():
-            for line in Path("/etc/os-release").read_text().splitlines():
-                if line.startswith("PRETTY_NAME="):
-                    distro_name = line.split("=", 1)[1].strip().strip('"')
-                    break
-    except Exception:
-        pass
+    uptime = uptime_seconds()
+    days, remainder = divmod(int(uptime or 0), 86400)
+    hours, remainder = divmod(remainder, 3600)
+    up_str = f"{days}d {hours}h {remainder // 60}m" if uptime is not None else "Unavailable"
+    distro_name = os_name()
 
     print(box_header("SYSTEM HARDWARE & KERNEL"))
     print(f" {Style.BOLD}OS / Distro:{Style.RESET}    {distro_name}")
     print(f" {Style.BOLD}Kernel:{Style.RESET}         {uname.release} ({uname.machine})")
     print(f" {Style.BOLD}Hostname:{Style.RESET}       {uname.nodename}")
     print(f" {Style.BOLD}Uptime:{Style.RESET}         {up_str}")
+
+    if IS_MACOS:
+        chip = corex_macos.output("sysctl", "-n", "machdep.cpu.brand_string")
+        total, available = corex_macos.memory_mib()
+        if chip:
+            print(f" {Style.BOLD}Processor:{Style.RESET}      {chip}")
+        if total:
+            print(f" {Style.BOLD}Physical RAM:{Style.RESET}   {total} MiB")
+        if available is not None:
+            print(f" {Style.BOLD}RAM available:{Style.RESET}  ~{available} MiB")
+        print(box_footer())
+        return
 
     tot_v, free_v = get_nvidia_vram()
     if tot_v:
@@ -3993,7 +4068,11 @@ def builtin_sys_info():
 
 
 def builtin_sys_update(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
+    from concurrent.futures import ThreadPoolExecutor
+
     args = extra_args or []
+    if IS_MACOS:
+        return builtin_mac_update(args)
     is_preview = "--preview" in args
 
     pm, inst_prefix, update_cmd, distro = detect_package_manager()
@@ -4016,25 +4095,25 @@ def builtin_sys_update(cfg: CoreXConfig, extra_args: Optional[List[str]] = None)
                     official_updates = [l for l in res.stdout.splitlines() if l.strip()]
                 except Exception:
                     pass
-            elif pm == "pacman":
+            elif distro == "arch":
                 try:
                     res = subprocess.run(["pacman", "-Qu"], capture_output=True, text=True, timeout=2)
                     official_updates = [l for l in res.stdout.splitlines() if l.strip()]
                 except Exception:
                     pass
-            elif pm == "apt":
+            elif distro == "debian":
                 try:
                     res = subprocess.run("apt list --upgradable 2>/dev/null | grep -v 'Listing...'", shell=True, capture_output=True, text=True, timeout=3)
                     official_updates = [l for l in res.stdout.splitlines() if l.strip()]
                 except Exception:
                     pass
-            elif pm == "dnf":
+            elif distro == "fedora":
                 try:
                     res = subprocess.run(["dnf", "check-update", "-q"], capture_output=True, text=True, timeout=3)
                     official_updates = [l for l in res.stdout.splitlines() if l.strip() and not l.startswith("Last metadata")]
                 except Exception:
                     pass
-            elif pm == "zypper":
+            elif distro == "suse":
                 try:
                     res = subprocess.run(["zypper", "list-updates"], capture_output=True, text=True, timeout=3)
                     official_updates = [l for l in res.stdout.splitlines() if l.strip() and not l.startswith("Loading")]
@@ -4153,26 +4232,26 @@ def builtin_sys_update(cfg: CoreXConfig, extra_args: Optional[List[str]] = None)
         return
 
     aur_bin = shutil.which("paru") or shutil.which("yay")
-    if pm == "pacman":
+    if distro == "arch":
         if aur_bin:
             log_info(f"Running full system & AUR update via {os.path.basename(aur_bin)}...")
             cmd = [aur_bin, "-Syu"]
         else:
             log_info("Running pacman system update...")
-            cmd = ["sudo", "pacman", "-Syu"]
-    elif pm == "apt":
+            cmd = [*shlex.split(pm), "-Syu"]
+    elif distro == "debian":
         log_info("Running apt update & upgrade...")
         cmd = ["sudo", "apt", "update", "&&", "sudo", "apt", "upgrade"]
-    elif pm == "dnf":
+    elif distro == "fedora":
         log_info("Running dnf upgrade...")
-        cmd = ["sudo", "dnf", "upgrade"]
-    elif pm == "zypper":
+        cmd = [*shlex.split(pm), "upgrade"]
+    elif distro == "suse":
         log_info("Running zypper update...")
         cmd = ["sudo", "zypper", "update"]
-    elif pm == "apk":
+    elif distro == "alpine":
         log_info("Running apk update & upgrade...")
         cmd = ["sudo", "apk", "update", "&&", "sudo", "apk", "upgrade"]
-    elif pm == "xbps":
+    elif distro == "void":
         log_info("Running xbps-install -Su...")
         cmd = ["sudo", "xbps-install", "-Su"]
     else:
@@ -4247,30 +4326,20 @@ def builtin_fetch(extra_args: Optional[List[str]] = None):
         subprocess.run(["fastfetch"])
         return
 
-    distro_name = "Linux"
-    try:
-        if Path("/etc/os-release").exists():
-            for line in Path("/etc/os-release").read_text().splitlines():
-                if line.startswith("PRETTY_NAME="):
-                    distro_name = line.split("=", 1)[1].strip().strip('"')
-                    break
-    except Exception:
-        pass
+    distro_name = os_name()
 
     uname = os.uname()
     u = os.environ.get("USER", "user")
     host_str = f"{u}@{uname.nodename}"
 
-    uptime_sec = 0
-    try:
-        with open("/proc/uptime") as f:
-            uptime_sec = float(f.readline().split()[0])
-    except Exception:
-        pass
-    hrs, rem = divmod(int(uptime_sec), 3600)
+    uptime_sec = uptime_seconds()
+    hrs, rem = divmod(int(uptime_sec or 0), 3600)
     mins, _ = divmod(rem, 60)
     days, hrs = divmod(hrs, 24)
     up_str = f"{days}d {hrs}h {mins}m" if days > 0 else f"{hrs}h {mins}m"
+
+    if uptime_sec is None:
+        up_str = "Unavailable"
 
     cpu_name = "Unknown CPU"
     try:
@@ -4313,7 +4382,11 @@ def builtin_fetch(extra_args: Optional[List[str]] = None):
 
     pm_count = 0
     pm_name = "pacman"
-    if shutil.which("pacman"):
+    if IS_MACOS and shutil.which("brew"):
+        pm_name = "homebrew"
+        installed = corex_macos.output("brew", "list")
+        pm_count = len(installed.splitlines())
+    elif shutil.which("pacman"):
         res = subprocess.run("pacman -Qq 2>/dev/null | wc -l", shell=True, capture_output=True, text=True, timeout=1.5)
         if res.stdout.strip().isdigit():
             pm_count = int(res.stdout.strip())
@@ -4351,6 +4424,15 @@ def builtin_fetch(extra_args: Optional[List[str]] = None):
             pw_status = "PipeWire (Active)"
     except Exception:
         pass
+
+    if IS_MACOS:
+        cpu_name = corex_macos.output("sysctl", "-n", "machdep.cpu.brand_string") or uname.machine
+        gpu_name = "Apple Silicon (Metal)" if corex_macos.output("sysctl", "-n", "hw.optional.arm64") == "1" else "See cx dri-info"
+        total, available = corex_macos.memory_mib()
+        if total:
+            ram_str = f"{total} MiB" if available is None else f"~{total - available} / {total} MiB used"
+        desktop_str = "Aqua"
+        pw_status = "Core Audio"
 
     c1 = "\033[38;2;137;180;250m"
     c2 = "\033[38;2;180;190;254m"
@@ -4492,8 +4574,9 @@ def builtin_clock():
 
         uptime_str = ""
         try:
-            with open("/proc/uptime") as f:
-                up_sec = float(f.readline().split()[0])
+            up_sec = uptime_seconds()
+            if up_sec is None:
+                raise ValueError("Uptime unavailable")
             hrs, rem = divmod(int(up_sec), 3600)
             mins, _ = divmod(rem, 60)
             days, hrs = divmod(hrs, 24)
@@ -5646,21 +5729,11 @@ def builtin_share(target: Optional[str] = None, extra_args: Optional[List[str]] 
         print(f"\r {Style.BOLD}Status:{Style.RESET}   {Style.GREEN}✔ Upload Successful!{Style.RESET}  (Host: {service_name})")
         print(f" {Style.BOLD}Link:{Style.RESET}     {Style.CYAN}{Style.BOLD}{url}{Style.RESET}")
 
-        copied = False
-        if shutil.which("wl-copy"):
-            subprocess.run(["wl-copy"], input=url.encode(), check=False)
-            copied = True
-        elif shutil.which("xclip"):
-            subprocess.run(["xclip", "-selection", "clipboard"], input=url.encode(), check=False)
-            copied = True
-        elif shutil.which("xsel"):
-            subprocess.run(["xsel", "-b"], input=url.encode(), check=False)
-            copied = True
-
+        copied = copy_to_clipboard(url)
         if copied:
             print(f" {Style.BOLD}Buffer:{Style.RESET}   {Style.GREEN}✔ Copied link to system clipboard!{Style.RESET}")
         else:
-            print(f" {Style.BOLD}Buffer:{Style.RESET}   {Style.DIM}(Clipboard tool not found: install wl-copy or xclip){Style.RESET}")
+            print(f" {Style.BOLD}Buffer:{Style.RESET}   {Style.DIM}(Could not copy to clipboard){Style.RESET}")
 
     finally:
         if tmp_file and tmp_file.exists():
@@ -5679,16 +5752,26 @@ def builtin_disks(extra_args: Optional[List[str]] = None):
     seen_dev_mnts = set()
 
     try:
-        res = subprocess.run(["df", "-h", "-T", "-P"], capture_output=True, text=True, timeout=3)
+        args = ["df", "-h"] if IS_MACOS else ["df", "-h", "-T", "-P"]
+        res = subprocess.run(args, capture_output=True, text=True, timeout=3, check=True)
         lines = res.stdout.strip().splitlines()
         if len(lines) > 1:
             for line in lines[1:]:
-                parts = line.split()
-                if len(parts) >= 7:
-                    dev, fstype, size, used, avail, use_pct, mnt = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]
+                if IS_MACOS:
+                    parts = line.split(None, 8)
+                    if len(parts) < 9:
+                        continue
+                    dev, size, used, avail, use_pct, _, _, _, mnt = parts
+                    fstype = "—"
+                else:
+                    parts = line.split(None, 6)
+                    if len(parts) < 7:
+                        continue
+                    dev, fstype, size, used, avail, use_pct, mnt = parts
+                if use_pct.rstrip("%").isdigit():
                     if fstype in ("tmpfs", "devtmpfs", "squashfs", "overlay", "efivarfs", "cgroup"):
                         continue
-                    if not dev.startswith("/dev/"):
+                    if not IS_MACOS and not dev.startswith("/dev/"):
                         continue
                     # Keep /, /home, /boot, and avoid duplicate subvolumes like /srv, /var/log for the same dev
                     if dev in seen_dev_mnts and mnt not in ("/", "/home", "/boot") and not mnt.startswith(("/mnt", "/media", "/run/media")):
@@ -5720,7 +5803,7 @@ def builtin_disks(extra_args: Optional[List[str]] = None):
 
     for m in mounts:
         pct = m["pct"]
-        filled = int((pct / 100.0) * bar_len)
+        filled = min(bar_len, int((pct / 100.0) * bar_len))
         empty = bar_len - filled
 
         if pct >= 85:
@@ -5766,17 +5849,18 @@ def builtin_audio_test(extra_args: Optional[List[str]] = None):
     print(box_header("COREX SPATIAL STEREO AUDIO VERIFICATION"))
 
     player = None
-    for p in ("pw-play", "paplay", "aplay"):
+    players = ("afplay",) if IS_MACOS else ("pw-play", "paplay", "aplay")
+    for p in players:
         if shutil.which(p):
             player = p
             break
 
     if not player:
-        print(f" {Style.RED}✖ Error: No audio player found (pw-play, paplay, or aplay required).{Style.RESET}")
+        print(f" {Style.RED}✖ Error: No audio player found ({' / '.join(players)}).{Style.RESET}")
         print(box_footer())
         return
 
-    server = "PipeWire" if shutil.which("pw-cli") else ("PulseAudio" if shutil.which("pactl") else "ALSA")
+    server = "Core Audio" if IS_MACOS else "PipeWire" if shutil.which("pw-cli") else ("PulseAudio" if shutil.which("pactl") else "ALSA")
     print(f" {Style.BOLD}Audio Subsystem:{Style.RESET} {Style.GREEN}{server}{Style.RESET}  (Engine: {player})")
 
     sink_info = "Default Stereo Sink"
@@ -5818,17 +5902,17 @@ def builtin_audio_test(extra_args: Optional[List[str]] = None):
 
     try:
         print(f"  {Style.CYAN}{Style.BOLD}◄◄ [ LEFT CHANNEL: 440 Hz (A4) ]{Style.RESET}                  ", end="", flush=True)
-        subprocess.run([player, str(f_left)], capture_output=True)
+        subprocess.run([player, str(f_left)], capture_output=True, check=True)
         print(f"{Style.GREEN}✔ OK{Style.RESET}")
         time.sleep(0.3)
 
         print(f"                     {Style.MAGENTA}{Style.BOLD}[ RIGHT CHANNEL: 880 Hz (A5) ] ►►{Style.RESET}  ", end="", flush=True)
-        subprocess.run([player, str(f_right)], capture_output=True)
+        subprocess.run([player, str(f_right)], capture_output=True, check=True)
         print(f"{Style.GREEN}✔ OK{Style.RESET}")
         time.sleep(0.3)
 
         print(f"        {Style.YELLOW}{Style.BOLD}◄◄◄ [ STEREO CENTER HARMONIC ] ►►►{Style.RESET}        ", end="", flush=True)
-        subprocess.run([player, str(f_center)], capture_output=True)
+        subprocess.run([player, str(f_center)], capture_output=True, check=True)
         print(f"{Style.GREEN}✔ OK{Style.RESET}")
 
         print(f"\n {Style.GREEN}✔ Spatial stereo channel test completed successfully.{Style.RESET}")
@@ -5846,6 +5930,14 @@ def builtin_audio_test(extra_args: Optional[List[str]] = None):
 def builtin_sensors(extra_args: Optional[List[str]] = None):
     args = extra_args or []
     watch = any(a in args for a in ("-w", "--watch", "watch"))
+    if IS_MACOS:
+        print(box_header("POWER & THERMAL TELEMETRY"), flush=True)
+        if watch:
+            subprocess.run(["sudo", "powermetrics", "--samplers", "thermal,cpu_power,gpu_power", "-i", "1000"])
+        else:
+            subprocess.run(["pmset", "-g", "batt"])
+            subprocess.run(["pmset", "-g", "therm"])
+        return
 
     def _render_frame():
         lines = []
@@ -6031,7 +6123,16 @@ def builtin_oom_score():
 
 
 def builtin_ram_breakdown():
-    print(box_header("PHYSICAL RAM FORENSIC BREAKDOWN"))
+    print(box_header("PHYSICAL RAM FORENSIC BREAKDOWN"), flush=True)
+    if IS_MACOS:
+        total, available = corex_macos.memory_mib()
+        if available is not None:
+            print(f"Estimated available: {available} MiB / {total} MiB", flush=True)
+        subprocess.run(["vm_stat"])
+        subprocess.run(["sysctl", "vm.swapusage"])
+        subprocess.run(["memory_pressure"])
+        print(box_footer())
+        return
     try:
         mem = Path("/proc/meminfo").read_text()
         def get_kb(key: str) -> int:
@@ -6193,24 +6294,34 @@ def builtin_mtu_bench():
     print(box_header("MTU / MSS PACKET SWEEP TEST"))
     # Find default gateway
     gw = "1.1.1.1"
-    try:
-        res = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
-        gw = res.stdout.split()[2]
-    except Exception:
-        pass
+    if IS_MACOS:
+        route = corex_macos.output("route", "-n", "get", "default")
+        gateway = re.search(r"gateway:\s+(\S+)", route)
+        if gateway:
+            gw = gateway[1]
+    else:
+        try:
+            res = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True)
+            gw = res.stdout.split()[2]
+        except (OSError, IndexError):
+            pass
     log_info(f"Probing target {gw} for maximum non-fragmented packet size...")
-    optimal = 1500
+    optimal = None
     for size in [1500, 1492, 1472, 1464, 1448, 1400, 1360]:
         # -M do means don't fragment
-        cmd = ["ping", "-c", "1", "-M", "do", "-s", str(size), "-W", "1", gw]
+        no_fragment = ["-D", "-W", "1000"] if IS_MACOS else ["-M", "do", "-W", "1"]
+        cmd = ["ping", "-c", "1", *no_fragment, "-s", str(size), gw]
         ret = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if ret.returncode == 0:
             optimal = size + 28 # Add IP+ICMP header
             print(f" {Style.GREEN}✔ Packet size {size} bytes passed (MTU = {optimal}){Style.RESET}")
             break
         else:
-            print(f" {Style.RED}✖ Packet size {size} bytes fragmented{Style.RESET}")
-    print(f"\n Recommended MTU for this interface: {Style.BOLD}{optimal}{Style.RESET}")
+            print(f" {Style.RED}✖ Packet size {size} bytes received no reply{Style.RESET}")
+    if optimal is None:
+        log_warn("The target did not answer the probe.")
+    else:
+        print(f"\n Largest responding MTU: {Style.BOLD}{optimal}{Style.RESET}")
     print(box_footer())
 
 
@@ -6253,7 +6364,7 @@ def builtin_port_forward():
 
 def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool = False):
     print(box_header("COREX SYSTEM DOCTOR & DEPENDENCY AUDITOR"))
-    log_info("Auditing command matrix, testing syntax and scanning dependencies...")
+    log_info("Auditing command syntax and checking declared dependencies...")
 
     total_commands = len(cfg.commands)
     ready_count = 0
@@ -6268,7 +6379,7 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
         "stream-video", "stream-radio", "rip-audio", "trim-video", "make-gif",
         "pw-devices", "pw-volume", "fkill", "snap-fzf", "my-ip", "port-audit",
         "serve-dir", "docker-fzf", "calc", "timer", "stopwatch", "notes", "todo",
-        "sys-info", "irq-top", "oom-score", "ram-breakdown", "hugepages-toggle",
+        "sys-info", "bg", "custom", "irq-top", "oom-score", "ram-breakdown", "hugepages-toggle",
         "socket-summary", "kmod-fzf", "vk-layers", "regex-test", "semver-bump",
         "mtu-bench", "pw-link-fzf", "port-forward", "doctor", "sens-watch",
         "gpu-clock", "cpu-turboboost", "mon-res", "mon-preset", "game-mode", "builder",
@@ -6276,11 +6387,17 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
         "sys-update", "update", "fetch", "type-test", "typing", "snake", "quote", "zen", "clock", "matrix", "cmatrix",
         "bonsai", "tree", "share", "upload", "paste", "disks", "disk", "df", "audio-test", "sound-test", "sensors", "thermals", "colors", "palette", "colortest",
         "stats", "top", "telemetry", "find", "search", "lookup", "export", "import", "integrations", "wm", "install-desktop", "desktop", "upgrade", "update-self", "self-update",
-        "wifi", "wlan", "wifi-manager", "wifi-scan", "proc", "process", "procs", "ps-inspect", "media-info", "mediainfo", "media", "ffprobe-info",
-        "bg", "background", "units", "daemons", "custom", "custom-commands", "list-custom"
+        "wifi", "wlan", "wifi-manager", "wifi-scan", "proc", "process", "procs", "ps-inspect", "media-info", "mediainfo", "media", "ffprobe-info"
     }
 
+    if IS_MACOS:
+        known_builtins.update(mac_platform_builtins())
+    unavailable = []
+    checked_deps = {}
     for cid, spec in cfg.commands.items():
+        if spec.unavailable:
+            unavailable.append(cid)
+            continue
         if cid == "doctor":
             ready_count += 1
             continue
@@ -6290,7 +6407,12 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
 
         # 1. Check declared dependencies
         for dep in spec.deps:
-            if not shutil.which(dep):
+            if dep not in checked_deps:
+                checked_deps[dep] = bool(
+                    corex_macos.output("xcrun", "--find", "swiftc") if IS_MACOS and dep == "xcrun"
+                    else shutil.which(dep)
+                )
+            if not checked_deps[dep]:
                 cmd_missing_deps.append(dep)
                 missing_deps_map.setdefault(dep, []).append(cid)
 
@@ -6304,12 +6426,15 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
             if b_name not in known_builtins:
                 syntax_errs.append((cid, f"Built-in '{b_name}' not implemented in dispatcher"))
 
-        if not cmd_missing_deps:
+        if not cmd_missing_deps and not any(error[0] == cid for error in syntax_errs):
             ready_count += 1
 
-    pct = (ready_count / total_commands * 100) if total_commands else 0
+    supported_count = total_commands - len(unavailable)
+    pct = (ready_count / supported_count * 100) if supported_count else 0
     print(f" {Style.BOLD}Total Actions In Matrix:{Style.RESET}   {total_commands}")
-    print(f" {Style.BOLD}Actions 100% Operational:{Style.RESET} {Style.GREEN}{Style.BOLD}{ready_count}{Style.RESET} / {total_commands} ({pct:.1f}%)")
+    print(f" {Style.BOLD}Pass syntax and dependency checks:{Style.RESET} {Style.GREEN}{ready_count}{Style.RESET} / {supported_count} ({pct:.1f}%)")
+    if unavailable:
+        print(f" {Style.BOLD}Unavailable on macOS ({len(unavailable)}):{Style.RESET} {', '.join(sorted(unavailable))}")
 
     if syntax_errs:
         print(f" {Style.BOLD}Shell Syntax Errors:{Style.RESET}      {Style.RED}{len(syntax_errs)} detected{Style.RESET}")
@@ -6321,8 +6446,8 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
     print(box_footer())
 
     if not missing_deps_map:
-        log_success("All registered workstation actions have 100% of their dependencies satisfied!")
-        return
+        log_success("All supported actions have their declared dependencies.")
+        return int(bool(syntax_errs))
 
     SPECIAL_INSTALL = {
         "demucs": "pipx install demucs (or uv tool install demucs)",
@@ -6331,9 +6456,11 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
     missing_system_pkgs = set()
     standalone_tools = []
 
+    if IS_MACOS:
+        SPECIAL_INSTALL["docker"] = "Install Docker Desktop, or install the Docker CLI and configure a container engine"
     for dep, affected_cmds in sorted(missing_deps_map.items()):
-        if dep in SPECIAL_INSTALL:
-            standalone_tools.append((dep, SPECIAL_INSTALL[dep], affected_cmds))
+        if dep in SPECIAL_INSTALL or PKG_MAP.get(dep, dep) is None:
+            standalone_tools.append((dep, SPECIAL_INSTALL.get(dep) or get_install_hint(dep), affected_cmds))
         else:
             pkg = PKG_MAP.get(dep, dep)
             missing_system_pkgs.add(pkg)
@@ -6343,7 +6470,7 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
             print(f"  • {Style.RED}{dep:<14}{Style.RESET} -> package: {Style.CYAN}{pkg:<16}{Style.RESET} (needed by: {Style.GRAY}{sample_cmds}{Style.RESET})")
 
     if standalone_tools:
-        print(f"\n{Style.YELLOW}{Style.BOLD}Python / Standalone Tools (Install via pipx or uv):{Style.RESET}")
+        print(f"\n{Style.YELLOW}{Style.BOLD}Dependencies with separate setup:{Style.RESET}")
         for dep, hint, affected_cmds in standalone_tools:
             sample_cmds = ", ".join(affected_cmds[:3])
             if len(affected_cmds) > 3:
@@ -6354,22 +6481,22 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
 
     if not sorted_pkgs:
         if standalone_tools:
-            log_info("All missing dependencies are standalone / pipx tools. Install them using the commands above.")
+            log_info("All missing dependencies are standalone / pipx tools. See the setup instructions above.")
         return
 
     if not pm or not inst_prefix:
-        log_warn("No supported package manager (apt, dnf, zypper, pacman, paru, yay, apk, xbps) found. Please install packages manually:")
+        log_warn("No supported package manager (brew, apt, dnf, zypper, pacman, paru, yay, apk, xbps) found. Please install packages manually:")
         print(f"  Packages: {' '.join(sorted_pkgs)}")
         return
 
-    install_cmd = f"{inst_prefix} {' '.join(sorted_pkgs)}"
+    install_cmd = f"{inst_prefix} {shlex.join(sorted_pkgs)}"
     distro_title = distro.title() if distro != "unknown" else "System"
     print(f"\n{Style.BOLD}Proposed Install Command ({distro_title} / {pm}):{Style.RESET}")
     print(f"  {Style.CYAN}{install_cmd}{Style.RESET}")
 
     if dry_run:
         print(f"\n{Style.YELLOW}[DRY-RUN]{Style.RESET} Skipped package installation.")
-        return
+        return int(bool(syntax_errs))
 
     do_install = auto_install
     if not do_install:
@@ -6405,6 +6532,51 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
 # ---------------------------------------------------------------------------
 # IN-APP COMMAND BUILDER & ACTION STUDIO
 # ---------------------------------------------------------------------------
+ACTION_FIELDS = ("category", "description", "command", "preview_cmd", "requires_sudo",
+                 "confirm", "deps", "unavailable", "disabled")
+
+
+def replace_config_section(text, name, values):
+    assignments = [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in values.items()]
+    if not assignments:
+        return text
+    block = "\n".join([f"[{name}]", *assignments]) + "\n\n"
+    pattern = rf"(?ms)^\s*\[{re.escape(name)}\][^\n]*\n.*?(?=(?:^[ \t]*\[|\Z))"
+    updated, found = re.subn(pattern, lambda _: "\n" + block, text)
+    return updated if found else text.rstrip() + "\n\n" + block
+
+
+def save_config_section(path, name, values):
+    text = path.read_text(encoding="utf-8")
+    path.write_text(replace_config_section(text, name, values), encoding="utf-8")
+    invalidate_config_cache()
+
+
+def save_action_definition(
+    cid: str, definition: Dict[str, Any], config_path: Optional[Path] = None,
+    macos_only: bool = False, merge: bool = False,
+):
+    """Write editable action fields while preserving other tables."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+        raise ValueError(f"Invalid action ID {cid!r}")
+    path = config_path or CONFIG_FILE
+    if not path.exists():
+        initialize_user_config(path)
+    text = path.read_text(encoding="utf-8")
+    existing = read_config_toml(path).get("commands", {}).get(cid, {}) if merge else {}
+    base = f"commands.{cid}"
+    tables = {}
+    if not macos_only:
+        tables[base] = {**existing, **definition}
+    variant = definition if macos_only else definition.get("macos")
+    if isinstance(variant, dict):
+        tables[f"{base}.macos"] = {**existing.get("macos", {}), **variant}
+    for name, values in tables.items():
+        text = replace_config_section(text, name, {key: values[key] for key in ACTION_FIELDS if key in values})
+    path.write_text(text, encoding="utf-8")
+    invalidate_config_cache()
+
+
 def save_command_to_config(
     cid: str,
     category: str,
@@ -6415,95 +6587,33 @@ def save_command_to_config(
     confirm: bool = False,
     deps: Optional[List[str]] = None,
     config_path: Optional[Path] = None,
-) -> bool:
-    """Saves or updates a command in config.toml, keeping doctor at the bottom."""
-    path = config_path or CONFIG_FILE
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("[general]\n\n[commands]\n", encoding="utf-8")
-
-    text = path.read_text(encoding="utf-8")
-
-    def escape_toml(val: str) -> str:
-        return val.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
-
-    lines = [
-        f"[commands.{cid}]",
-        f'category = "{escape_toml(category)}"',
-        f'description = "{escape_toml(description)}"',
-        f'command = "{escape_toml(command)}"',
-    ]
-    if preview_cmd:
-        lines.append(f'preview_cmd = "{escape_toml(preview_cmd)}"')
-    else:
-        lines.append(f'preview_cmd = "echo \\"Action: {escape_toml(cid)}\\""')
-    lines.append(f'requires_sudo = {"true" if requires_sudo else "false"}')
-    lines.append(f'confirm = {"true" if confirm else "false"}')
-    deps_list = deps or []
-    deps_formatted = ", ".join([f'"{escape_toml(d)}"' for d in deps_list])
-    lines.append(f'deps = [{deps_formatted}]')
-    block = "\n".join(lines) + "\n\n"
-
-    # If updating an existing command:
-    pattern = rf"(?ms)^\[commands\.{re.escape(cid)}\].*?(?=(?:^\[|\Z))"
-    if re.search(pattern, text):
-        new_text = re.sub(pattern, block, text)
-    else:
-        # Insert before [commands.doctor] if present to keep doctor at bottom
-        doctor_pos = text.find("[commands.doctor]")
-        if doctor_pos != -1:
-            new_text = text[:doctor_pos] + block + text[doctor_pos:]
-        else:
-            new_text = text.rstrip() + "\n\n" + block
-
-    path.write_text(new_text, encoding="utf-8")
-    invalidate_config_cache()
-    return True
+    macos_only: bool = False,
+):
+    save_action_definition(cid, {
+        "category": category,
+        "description": description,
+        "command": command,
+        "preview_cmd": preview_cmd,
+        "requires_sudo": requires_sudo,
+        "confirm": confirm,
+        "deps": deps or [],
+    }, config_path, macos_only)
 
 
 def remove_command_from_config(cid: str, config_path: Optional[Path] = None) -> bool:
-    """Removes a custom command from config.toml or sets disabled=true for built-in commands."""
+    """Removes a command from config.toml."""
     path = config_path or CONFIG_FILE
-    default_path = get_default_config_path()
-    is_builtin = False
-    if default_path and default_path.exists():
-        try:
-            import tomllib
-            with open(default_path, "rb") as df:
-                d_data = tomllib.load(df)
-            if cid in d_data.get("commands", {}):
-                is_builtin = True
-        except Exception:
-            pass
-
     if not path.exists():
-        if is_builtin:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"[general]\n\n[commands.{cid}]\ndisabled = true\n\n", encoding="utf-8")
-            invalidate_config_cache()
-            return True
         return False
-
     text = path.read_text(encoding="utf-8")
-    pattern = rf"(?ms)^\[commands\.{re.escape(cid)}\].*?(?=(?:^\[|\Z))"
-
-    if is_builtin:
-        dis_block = f"[commands.{cid}]\ndisabled = true\n\n"
-        if re.search(pattern, text):
-            new_text = re.sub(pattern, dis_block, text)
-        else:
-            new_text = text.rstrip() + "\n\n" + dis_block
-        path.write_text(new_text, encoding="utf-8")
-        invalidate_config_cache()
-        return True
-    else:
-        if not re.search(pattern, text):
-            return False
-        new_text = re.sub(pattern, "", text)
-        new_text = re.sub(r"\n{3,}", "\n\n", new_text)
-        path.write_text(new_text, encoding="utf-8")
-        invalidate_config_cache()
-        return True
+    pattern = rf"(?ms)^\[commands\.{re.escape(cid)}(?:\.macos)?\].*?(?=(?:^\[|\Z))"
+    if not re.search(pattern, text):
+        return False
+    new_text = re.sub(pattern, "", text)
+    new_text = re.sub(r"\n{3,}", "\n\n", new_text)
+    path.write_text(new_text, encoding="utf-8")
+    invalidate_config_cache()
+    return True
 
 
 def sync_completions(cfg: CoreXConfig):
@@ -6528,6 +6638,14 @@ def sync_completions(cfg: CoreXConfig):
             zsh_path.write_text(generate_zsh_completions(cfg), encoding="utf-8")
         except Exception:
             pass
+
+
+def refresh_action_config(cfg: CoreXConfig):
+    updated = load_config(cfg.source_path)
+    cfg.commands = updated.commands
+    cfg.action_overrides = updated.action_overrides
+    cfg.disabled_actions = updated.disabled_actions
+    sync_completions(cfg)
 
 
 def detect_command_dependencies(cmd_str: str) -> List[str]:
@@ -6669,10 +6787,11 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
     if test_ans in ("y", "yes"):
         print(f"\n{Style.CYAN}--- Executing Test Run ---{Style.RESET}")
         test_cmd = f"sudo {cmd_str}" if req_sudo and not cmd_str.strip().startswith("sudo") else cmd_str
-        ret = subprocess.run(test_cmd, shell=True)
+        ret = subprocess.run(test_cmd, shell=True, executable=ACTION_SHELL)
         print(f"{Style.CYAN}--- Test Exited with Code {ret.returncode} ---{Style.RESET}\n")
 
-    save_ans = prompt_user(f"Save and register action '{cid}' to ~/.config/corex/config.toml? [Y/n]: ", default="y").lower()
+    config_path = cfg.source_path or CONFIG_FILE
+    save_ans = prompt_user(f"Save and register action '{cid}' to {config_path}? [Y/n]: ", default="y").lower()
     if save_ans in ("", "y", "yes"):
         save_command_to_config(
             cid=cid,
@@ -6683,20 +6802,11 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
             requires_sudo=req_sudo,
             confirm=confirm,
             deps=deps,
+            config_path=config_path,
         )
-        cfg.commands[cid] = CommandSpec(
-            id=cid,
-            category=category,
-            description=desc,
-            command=cmd_str,
-            preview_cmd=preview_cmd,
-            requires_sudo=req_sudo,
-            confirm=confirm,
-            deps=deps,
-        )
-        sync_completions(cfg)
+        refresh_action_config(cfg)
         print(f"\n{box_header('ACTION SUCCESSFULLY REGISTERED', color=Style.GREEN)}")
-        print(f"  {Style.GREEN}✔ Action '{cid}' saved to ~/.config/corex/config.toml{Style.RESET}")
+        print(f"  {Style.GREEN}✔ Action '{cid}' saved to {config_path}{Style.RESET}")
         print(f"  {Style.GREEN}✔ Shell completions updated for Fish, Bash, and Zsh{Style.RESET}")
         print(f"  ⚡ Run it immediately with: {Style.BOLD}{Style.CYAN}cx {cid}{Style.RESET}")
         print(box_footer(color=Style.GREEN) + "\n")
@@ -6719,6 +6829,7 @@ def wizard_edit_action(cfg: CoreXConfig, target_id: Optional[str] = None):
         return
 
     spec = cfg.commands[cid]
+    config_path = cfg.source_path or CONFIG_FILE
     print(f"\n{box_header(f'EDIT ACTION: {cid}', color=Style.YELLOW)}")
     print(f"  [1] Interactive Field-by-Field Wizard")
     print(f"  [2] Open in Text Editor ($EDITOR)")
@@ -6728,14 +6839,14 @@ def wizard_edit_action(cfg: CoreXConfig, target_id: Optional[str] = None):
     if mode == "2":
         ed = get_default_editor(cfg)
         line_num = 1
-        if CONFIG_FILE.exists():
-            for idx, line in enumerate(CONFIG_FILE.read_text(encoding="utf-8").splitlines(), 1):
+        if config_path.exists():
+            for idx, line in enumerate(config_path.read_text(encoding="utf-8").splitlines(), 1):
                 if line.strip() == f"[commands.{cid}]":
                     line_num = idx
                     break
-        subprocess.run([ed, f"+{line_num}", str(CONFIG_FILE)])
+        subprocess.run([ed, f"+{line_num}", str(config_path)])
         log_success(f"Configuration file edited. Shell completions updating...")
-        sync_completions(load_config())
+        refresh_action_config(cfg)
         return
 
     if mode != "1":
@@ -6752,27 +6863,16 @@ def wizard_edit_action(cfg: CoreXConfig, target_id: Optional[str] = None):
     new_deps_raw = prompt_user(f"Dependencies [{deps_str}]: ", default=deps_str)
     new_deps = [d.strip() for d in new_deps_raw.replace(" ", ",").split(",") if d.strip()]
 
-    save_command_to_config(
-        cid=cid,
-        category=spec.category,
-        description=new_desc,
-        command=new_cmd,
-        preview_cmd=new_prev,
-        requires_sudo=new_sudo,
-        confirm=new_conf,
-        deps=new_deps,
-    )
-    cfg.commands[cid] = CommandSpec(
-        id=cid,
-        category=spec.category,
-        description=new_desc,
-        command=new_cmd,
-        preview_cmd=new_prev,
-        requires_sudo=new_sudo,
-        confirm=new_conf,
-        deps=new_deps,
-    )
-    sync_completions(cfg)
+    updates = {
+        "description": new_desc, "command": new_cmd, "preview_cmd": new_prev,
+        "requires_sudo": new_sudo, "confirm": new_conf, "deps": new_deps,
+    }
+    diff = changed_fields({key: getattr(spec, key) for key in updates}, updates)
+    if not diff:
+        log_info(f"No changes to '{cid}'.")
+        return
+    save_action_definition(cid, diff, config_path, macos_only=IS_MACOS, merge=True)
+    refresh_action_config(cfg)
     log_success(f"Action '{cid}' updated successfully!")
 
 
@@ -6792,15 +6892,17 @@ def wizard_delete_action(cfg: CoreXConfig, target_id: Optional[str] = None):
         log_error(f"Action '{cid}' not found.")
         return
 
-    ans = prompt_user(f"Are you sure you want to permanently delete action '{cid}'? [y/N]: ", default="n").lower()
+    ans = prompt_user(f"Remove or disable action '{cid}'? [y/N]: ", default="n").lower()
     if ans in ("y", "yes"):
-        if remove_command_from_config(cid):
-            if cid in cfg.commands:
-                del cfg.commands[cid]
-            sync_completions(cfg)
-            log_success(f"Action '{cid}' permanently removed from configuration.")
+        if cid in cfg.default_actions:
+            save_action_definition(cid, {"disabled": True}, cfg.source_path, merge=True)
+            log_success(f"Disabled built-in action '{cid}'.")
+        elif remove_command_from_config(cid, cfg.source_path):
+            log_success(f"Removed custom action '{cid}'.")
         else:
             log_error(f"Could not remove '{cid}' from config file.")
+            return
+        refresh_action_config(cfg)
     else:
         log_info("Deletion canceled.")
 
@@ -6957,7 +7059,7 @@ def builtin_theme(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
                 print(f"  • {Style.CYAN}{tid:<18}{Style.RESET} {Style.WHITE}{tinfo['name']:<18}{Style.RESET} {Style.GRAY}{tinfo['desc']}{Style.RESET}{active}")
             return
         if sub in THEMES:
-            set_config_theme(sub)
+            set_config_theme(sub, cfg.source_path)
             apply_theme(sub)
             log_success(f"Active theme set to '{sub}'. Saved to {CONFIG_FILE}.")
             return
@@ -6965,13 +7067,13 @@ def builtin_theme(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
         return
 
     # Interactive FZF chooser
-    self_exe = os.path.abspath(sys.argv[0])
+    self_exe = self_command()
     items = []
     for tid, tinfo in THEMES.items():
         is_cur = " ★ (active)" if tid == CURRENT_THEME else ""
         items.append(f"{tid}\t{tinfo['name']}{is_cur}\t{tinfo['desc']}")
 
-    preview_call = f"python3 '{self_exe}' __preview_theme {{1}}"
+    preview_call = f"{self_exe} __preview_theme {{1}}"
     extra = [
         "--delimiter=\t",
         "--with-nth=1,2,3",
@@ -6997,7 +7099,7 @@ def builtin_theme(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
 
     chosen_theme = sel[0].split("\t")[0].strip()
     if chosen_theme in THEMES:
-        set_config_theme(chosen_theme)
+        set_config_theme(chosen_theme, cfg.source_path)
         apply_theme(chosen_theme)
         log_success(f"Theme '{chosen_theme}' applied and saved to {CONFIG_FILE}.")
 
@@ -7195,6 +7297,9 @@ def builtin_find(cfg: CoreXConfig, query: str = "", extra_args: Optional[List[st
         is_alias = cid in COMMAND_ALIASES
         target_info = f" {dim}(alias for {COMMAND_ALIASES[cid]}){rst}" if is_alias else ""
         print(f"   • {bld}{cid:<18}{rst}{target_info} {t_col}{tag:<8}{rst} {dim}{spec.description}{rst}")
+        if spec.unavailable:
+            print(f"     {Style.YELLOW}Unavailable on macOS.{rst} {spec.unavailable}")
+            continue
         cmd_snippet = spec.command.strip().replace("\n", " ")
         if len(cmd_snippet) > 70:
             cmd_snippet = cmd_snippet[:67] + "..."
@@ -7209,97 +7314,66 @@ def builtin_find(cfg: CoreXConfig, query: str = "", extra_args: Optional[List[st
 # ---------------------------------------------------------------------------
 # PROFILE & DOTFILES SYNCHRONIZATION
 # ---------------------------------------------------------------------------
-def save_command_override(cid: str, override_dict: Dict[str, Any], config_path: Optional[Path] = None):
-    """Saves or updates overridden fields for a built-in command in user's config.toml."""
-    path = config_path or CONFIG_FILE
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("[general]\n\n[commands]\n", encoding="utf-8")
+def personal_actions(cfg):
+    custom = {}
+    overrides = {}
+    disabled = []
+    for cid, definition in sorted(cfg.action_overrides.items()):
+        if action_disabled(definition):
+            disabled.append(cid)
+            definition = {key: value for key, value in definition.items() if key != "disabled"}
+        if definition:
+            target = overrides if cid in cfg.default_actions else custom
+            target[cid] = definition
+    return custom, overrides, disabled
 
-    text = path.read_text(encoding="utf-8")
-    pattern = rf"(?ms)^\[commands\.{re.escape(cid)}\].*?(?=(?:^\[|\Z))"
 
-    def escape_toml(val: str) -> str:
-        return val.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+def builtin_custom(cfg: CoreXConfig, args: List[str]):
+    if args and args[0] in ("--help", "-h", "help"):
+        print("Usage: cx custom [--list|-l]")
+        return 0
+    raw = bool(args and args[0] in ("--list", "-l", "--raw"))
+    if args and not raw:
+        log_error("Usage: cx custom [--list|-l]")
+        return 2
 
-    lines = [f"[commands.{cid}]"]
-    for k, v in override_dict.items():
-        if isinstance(v, bool):
-            lines.append(f'{k} = {"true" if v else "false"}')
-        elif isinstance(v, list):
-            fmtd = ", ".join([f'"{escape_toml(str(x))}"' for x in v])
-            lines.append(f'{k} = [{fmtd}]')
-        elif isinstance(v, (int, float)):
-            lines.append(f'{k} = {v}')
+    custom, overrides, disabled = personal_actions(cfg)
+    if not raw:
+        print(box_header("CUSTOM ACTIONS & CONFIGURATION OVERRIDES"))
+        if not cfg.action_overrides:
+            print(f"No overrides in {cfg.source_path or CONFIG_FILE}.")
+    for cid, fields in sorted(cfg.action_overrides.items()):
+        spec = cfg.commands.get(cid)
+        category = spec.category if spec else fields.get("category", "Custom Actions")
+        description = spec.description if spec else fields.get("description", "")
+        if raw:
+            print("\t".join(str(field).replace("\t", " ").replace("\n", " ")
+                            for field in (cid, category, description)))
         else:
-            lines.append(f'{k} = "{escape_toml(str(v))}"')
-
-    block = "\n".join(lines) + "\n\n"
-    if re.search(pattern, text):
-        new_text = re.sub(pattern, block, text)
-    else:
-        new_text = text.rstrip() + "\n\n" + block
-
-    path.write_text(new_text, encoding="utf-8")
-    invalidate_config_cache()
+            kind = "disabled" if cid in cfg.disabled_actions else "override" if cid in overrides else "custom"
+            extra = f" ({', '.join(fields)})" if cid in overrides else ""
+            print(f" {cid} [{kind}]{extra} {description}")
+    if raw:
+        return 0
+    print(box_footer())
+    if not sys.stdin.isatty() or not cfg.action_overrides:
+        return 0
+    active = [cid for cid in sorted(custom.keys() | overrides.keys())
+              if cid in cfg.commands and not cfg.commands[cid].unavailable]
+    selected = run_fzf(
+        [f"{cid}\t{cfg.commands[cid].description}" for cid in active],
+        prompt="Custom actions > ", preview_cmd=f"{self_command(cfg.source_path)} __preview {{1}}",
+        extra_args=["--delimiter=\t"],
+    ) if active else []
+    if selected:
+        execute_command(selected[0].split("\t", 1)[0], cfg)
+    return 0
 
 
 def builtin_export(cfg: CoreXConfig, target_path: Optional[str] = None, full: bool = False):
-    out_path = Path(target_path).expanduser() if target_path else Path.home() / ".local" / "share" / "corex" / f"corex-profile-{int(time.time())}.json"
+    out_path = Path(target_path).expanduser() if target_path else STATE_FILE.parent / f"corex-profile-{int(time.time())}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    state = load_user_state()
-    default_path = get_default_config_path()
-    default_cmds = {}
-    if default_path and default_path.exists():
-        try:
-            import tomllib
-            with open(default_path, "rb") as df:
-                d_data = tomllib.load(df)
-                default_cmds = d_data.get("commands", {})
-        except Exception:
-            pass
-
-    user_data = {}
-    if CONFIG_FILE.exists():
-        try:
-            import tomllib
-            with open(CONFIG_FILE, "rb") as uf:
-                user_data = tomllib.load(uf)
-        except Exception:
-            pass
-
-    u_cmds = user_data.get("commands", {})
-    custom_cmds = {}
-    overrides = {}
-    disabled_cmds = []
-
-    for cid, cdef in u_cmds.items():
-        if cdef.get("disabled") is True or str(cdef.get("disabled")).lower() in ("true", "1", "yes"):
-            disabled_cmds.append(cid)
-        elif cid not in default_cmds:
-            custom_cmds[cid] = cdef
-        else:
-            diff = {}
-            d_spec = default_cmds[cid]
-            for fld in ("category", "description", "command", "preview_cmd", "requires_sudo", "confirm", "deps"):
-                if fld in cdef and cdef[fld] != d_spec.get(fld):
-                    diff[fld] = cdef[fld]
-            if diff:
-                overrides[cid] = diff
-
-    for cid, spec in cfg.commands.items():
-        if cid not in default_cmds and cid not in custom_cmds:
-            custom_cmds[cid] = {
-                "category": spec.category,
-                "description": spec.description,
-                "command": spec.command,
-                "preview_cmd": spec.preview_cmd,
-                "requires_sudo": spec.requires_sudo,
-                "confirm": spec.confirm,
-                "deps": spec.deps,
-            }
-
+    custom, overrides, disabled = personal_actions(cfg)
     export_data = {
         "format": "corex-profile",
         "version": VERSION,
@@ -7308,161 +7382,97 @@ def builtin_export(cfg: CoreXConfig, target_path: Optional[str] = None, full: bo
         "hostname": socket.gethostname(),
         "theme": cfg.theme,
         "editor": cfg.editor,
-        "pinned": state.get("pinned", []),
+        "pinned": load_user_state().get("pinned", []),
+        "settings": cfg.setting_overrides,
+        "custom_commands": custom,
+        "overrides": overrides,
+        "disabled_commands": disabled,
+        "total_catalog_count": len(cfg.commands),
     }
-
     if full:
         export_data["commands"] = {
-            cid: {
-                "category": spec.category,
-                "description": spec.description,
-                "command": spec.command,
-                "preview_cmd": spec.preview_cmd,
-                "requires_sudo": spec.requires_sudo,
-                "confirm": spec.confirm,
-                "deps": spec.deps,
-            }
+            cid: {field: getattr(spec, field) for field in ACTION_FIELDS if hasattr(spec, field)}
             for cid, spec in cfg.commands.items()
         }
-        export_data["total_catalog_count"] = len(cfg.commands)
-    else:
-        export_data["custom_commands"] = custom_cmds
-        export_data["overrides"] = overrides
-        export_data["disabled_commands"] = disabled_cmds
-        export_data["total_catalog_count"] = len(cfg.commands)
-
-    with open(out_path, "w") as f:
-        json.dump(export_data, f, indent=2)
-
-    c_green = "\033[38;2;166;227;161m"
-    print(f"\n {c_green}{Style.BOLD}✔ CoreX Profile Successfully Exported!{Style.RESET}")
-    print(f"   • Destination: {Style.CYAN}{out_path}{Style.RESET}")
-    print(f"   • Export Type: {Style.BOLD}{'Full Catalog (--full)' if full else 'User Overrides & Custom Actions'}{Style.RESET}")
-    print(f"   • Theme:       {Style.BOLD}{cfg.theme}{Style.RESET}")
-    print(f"   • Pinned:      {len(export_data['pinned'])} favorites")
-    if full:
-        print(f"   • Commands:    {len(cfg.commands)} catalog actions")
-    else:
-        print(f"   • Custom Cmds: {len(custom_cmds)} custom actions")
-        if overrides:
-            print(f"   • Overrides:   {len(overrides)} built-in modifications")
-        if disabled_cmds:
-            print(f"   • Disabled:    {len(disabled_cmds)} hidden built-ins")
-    print(f"\n   To restore on another machine: {Style.CYAN}cx import {out_path}{Style.RESET}\n")
+    out_path.write_text(json.dumps(export_data, indent=2) + "\n", encoding="utf-8")
+    log_success(f"Exported {'full catalog' if full else 'personal configuration'} to {out_path}")
 
 
 def builtin_import(cfg: CoreXConfig, source_path: Optional[str] = None):
     if not source_path:
         log_error("Usage: cx import <path-to-profile.json>")
-        return
-
+        return 2
     in_path = Path(source_path).expanduser()
-    if not in_path.is_file():
-        log_error(f"Import file not found: {in_path}")
-        return
+    data = json.loads(in_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("format") != "corex-profile":
+        log_error("Invalid CoreX profile format.")
+        return 1
 
-    try:
-        with open(in_path, "r") as f:
-            data = json.load(f)
-    except Exception as e:
-        log_error(f"Failed to parse profile JSON: {e}")
-        return
+    path = cfg.source_path or CONFIG_FILE
+    if path.exists():
+        backup = path.with_name(f"{path.name}.bak.{time.time_ns()}")
+        shutil.copyfile(path, backup)
+        log_info(f"Backup: {backup}")
+    else:
+        initialize_user_config(path)
 
-    if data.get("format") != "corex-profile":
-        log_error("Invalid profile format. File must be generated by 'cx export'.")
-        return
+    settings = data.get("settings", {})
+    if not isinstance(settings, dict):
+        settings = {}
+    defaults = read_config_toml(DEFAULT_CONFIG_TEMPLATE)
+    for section in ("general", "ai"):
+        values = settings.get(section, {})
+        values = {key: value for key, value in values.items() if key in defaults.get(section, {})} if isinstance(values, dict) else {}
+        if section == "general":
+            if data.get("theme") in THEMES:
+                values.setdefault("theme", data["theme"])
+            if isinstance(data.get("editor"), str):
+                values.setdefault("editor", data["editor"])
+        if values:
+            save_config_section(path, section, {**read_config_toml(path).get(section, {}), **values})
 
-    bak_path = CONFIG_FILE.parent / f"config.toml.bak.{int(time.time())}"
-    if CONFIG_FILE.exists():
-        shutil.copy(CONFIG_FILE, bak_path)
+    definitions = {}
+    for field in ("custom_commands", "overrides"):
+        entries = data.get(field)
+        if isinstance(entries, dict):
+            definitions.update(entries)
+    if not any(key in data for key in ("custom_commands", "overrides", "disabled_commands")):
+        entries = data.get("commands", {})
+        if isinstance(entries, dict):
+            definitions.update({cid: value for cid, value in entries.items() if cid not in cfg.default_actions})
+    disabled = data.get("disabled_commands", [])
+    if isinstance(disabled, list):
+        for cid in disabled:
+            if isinstance(cid, str) and isinstance(definitions.get(cid, {}), dict):
+                definitions[cid] = {**definitions.get(cid, {}), "disabled": True}
 
-    imp_theme = data.get("theme")
-    if imp_theme and imp_theme in THEMES:
-        set_config_theme(imp_theme)
-        apply_theme(imp_theme)
+    restored = 0
+    for cid, definition in definitions.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", cid) or not isinstance(definition, dict):
+            log_warn(f"Skipping invalid action definition for {cid!r}.")
+            continue
+        save_action_definition(cid, definition, path, merge=True)
+        restored += 1
 
-    imp_pinned = data.get("pinned", [])
-    if isinstance(imp_pinned, list):
+    pinned = data.get("pinned")
+    if isinstance(pinned, list):
         state = load_user_state()
-        state["pinned"] = imp_pinned
+        state["pinned"] = pinned
         save_user_state(state)
-
-    restored_custom = 0
-    restored_overrides = 0
-    restored_disabled = 0
-
-    imp_custom = data.get("custom_commands", {})
-    if isinstance(imp_custom, dict):
-        for cid, cdef in imp_custom.items():
-            save_command_to_config(
-                cid=cid,
-                category=cdef.get("category", "Custom Actions"),
-                description=cdef.get("description", ""),
-                command=cdef.get("command", ""),
-                preview_cmd=cdef.get("preview_cmd", ""),
-                requires_sudo=bool(cdef.get("requires_sudo", False)),
-                confirm=bool(cdef.get("confirm", False)),
-                deps=list(cdef.get("deps", [])),
-            )
-            restored_custom += 1
-
-    imp_overrides = data.get("overrides", {})
-    if isinstance(imp_overrides, dict):
-        for cid, diff in imp_overrides.items():
-            save_command_override(cid, diff)
-            restored_overrides += 1
-
-    imp_disabled = data.get("disabled_commands", [])
-    if isinstance(imp_disabled, list):
-        for cid in imp_disabled:
-            remove_command_from_config(cid)
-            restored_disabled += 1
-
-    # Also handle legacy / full catalog profiles
-    imp_all_cmds = data.get("commands", {})
-    if isinstance(imp_all_cmds, dict) and not imp_custom and not imp_overrides:
-        default_path = get_default_config_path()
-        default_cmds = {}
-        if default_path and default_path.exists():
-            try:
-                import tomllib
-                with open(default_path, "rb") as df:
-                    default_cmds = tomllib.load(df).get("commands", {})
-            except Exception:
-                pass
-        for cid, cdef in imp_all_cmds.items():
-            if cid not in default_cmds:
-                save_command_to_config(
-                    cid=cid,
-                    category=cdef.get("category", "Custom Actions"),
-                    description=cdef.get("description", ""),
-                    command=cdef.get("command", ""),
-                    preview_cmd=cdef.get("preview_cmd", ""),
-                    requires_sudo=bool(cdef.get("requires_sudo", False)),
-                    confirm=bool(cdef.get("confirm", False)),
-                    deps=list(cdef.get("deps", [])),
-                )
-                restored_custom += 1
-
     invalidate_config_cache()
-
-    c_green = "\033[38;2;166;227;161m"
-    print(f"\n {c_green}{Style.BOLD}✔ CoreX Profile Successfully Imported!{Style.RESET}")
-    print(f"   • Backup created:    {Style.GRAY}{bak_path}{Style.RESET}")
-    print(f"   • Theme applied:     {Style.BOLD}{imp_theme or 'unchanged'}{Style.RESET}")
-    print(f"   • Pinned favorites:  {len(imp_pinned)} restored")
-    print(f"   • Custom actions:    {restored_custom} restored")
-    if restored_overrides:
-        print(f"   • Overrides applied: {restored_overrides} restored")
-    if restored_disabled:
-        print(f"   • Disabled actions:  {restored_disabled} restored")
-    print(f"\n   Run {Style.CYAN}cx{Style.RESET} to open your updated menu.\n")
+    sync_completions(load_config(cfg.source_path))
+    log_success(f"Imported {restored} action settings from {in_path}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
 # DESKTOP & WINDOW MANAGER INTEGRATION
 # ---------------------------------------------------------------------------
 def builtin_install_desktop():
+    if IS_MACOS:
+        launcher = corex_macos.install_launcher(COREX_EXECUTABLE, sys.executable, os.environ["PATH"])
+        log_success(f"Installed {launcher}. Open it in Finder or Spotlight to launch CoreX in Terminal.")
+        return
     desktop_dir = Path.home() / ".local" / "share" / "applications"
     desktop_dir.mkdir(parents=True, exist_ok=True)
     target = desktop_dir / "corex.desktop"
@@ -7496,6 +7506,11 @@ StartupNotify=false
 
 
 def builtin_integrations():
+    if IS_MACOS:
+        print("Run cx install-desktop to install CoreX.app in ~/Applications.")
+        print("Open the app in Finder, Spotlight, or the Dock. It opens CoreX in Terminal.")
+        print("For a keyboard shortcut, create a Shortcuts action that opens CoreX.app.")
+        return
     c_blue = "\033[38;2;137;180;250m"
     rst = Style.RESET
     bld = Style.BOLD
@@ -7546,8 +7561,11 @@ def builtin_upgrade(dry_run: bool = False):
     print(f" {c_blue}╰─────────────────────────────────────────────────────────────────────╯{rst}\n")
 
     repo_dir = Path(__file__).resolve().parent
-    is_git = (repo_dir / ".git").is_dir()
+    is_git = (repo_dir / ".git").exists()
 
+    if not is_git and IS_MACOS:
+        log_info("Run ./install.sh from a CoreX Git checkout to enable the repository updater.")
+        return
     if not is_git:
         print(f"  {c_yellow}{bld}▲ Notice:{rst} CoreX is installed from package distribution.")
         print(f"  To update, run your package manager:")
@@ -7588,14 +7606,14 @@ def builtin_upgrade(dry_run: bool = False):
         if (repo_dir / "install.sh").exists():
             print(f"  • Re-indexing:      {dim}Refreshing shell completions & symlinks...{rst}")
             try:
-                subprocess.run([str(repo_dir / "install.sh")], capture_output=True, timeout=10)
-            except Exception:
-                pass
+                subprocess.run([str(repo_dir / "install.sh")], capture_output=True, timeout=30, check=True)
+            except (OSError, subprocess.SubprocessError):
+                log_warn("Installation refresh failed. Run ./install.sh from the CoreX checkout.")
 
         print(f"\n  {c_green}{bld}✔ CoreX successfully updated to commit {new_commit}!{rst}")
         print(f"  • Doctor check:     {dim}Running verification...{rst}")
         doc_res = subprocess.run([str(repo_dir / "corex"), "doctor", "--dry-run"], capture_output=True, text=True)
-        if "173 / 173" in doc_res.stdout or "100.0%" in doc_res.stdout:
+        if doc_res.returncode == 0 and "100.0%" in doc_res.stdout:
             print(f"  • Catalog Status:   {c_green}✔ 100% Operational{rst}\n")
         else:
             print(f"  • Catalog Status:   {c_yellow}Review 'cx doctor' for details{rst}\n")
@@ -7604,6 +7622,342 @@ def builtin_upgrade(dry_run: bool = False):
         log_error(f"Update failed during git command: {e.stderr or e}")
     except Exception as e:
         log_error(f"Unexpected error during upgrade: {e}")
+
+
+# ---------------------------------------------------------------------------
+# macOS Workstation Actions
+# ---------------------------------------------------------------------------
+def run_mac_native(args, **kwargs):
+    try:
+        binary = corex_macos.native_helper(CONFIG_CACHE_FILE.parent, SOURCE_DIR)
+        return subprocess.run([str(binary), *args], **kwargs)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        log_error(f"CoreX native helper failed: {exc}")
+        return None
+
+
+def mac_wifi_networks():
+    result = run_mac_native(["wifi-scan"], stdout=subprocess.PIPE, text=True, timeout=45)
+    if result is None or result.returncode:
+        return None
+    return json.loads(result.stdout)
+
+
+def mac_wifi_label(point):
+    ssid = re.sub(r"[\x00-\x1f\x7f-\x9f]", "�", point["ssid"])
+    channel = point.get("channel") or "?"
+    security = "secured" if point["secure"] else "open"
+    bssid = point.get("bssid") or "hidden"
+    return f"{ssid}  |  {point['signal']} dBm  |  ch {channel}  |  {security}  |  {bssid}"
+
+
+def builtin_mac_wifi(args):
+    aliases = {
+        "-s": "list", "--scan": "list", "--list": "list", "scan": "list",
+        "-i": "status", "--status": "status", "info": "status",
+        "enable": "on", "disable": "off", "down": "disconnect", "join": "connect",
+    }
+    mode = aliases.get(args[0], args[0]) if args else ""
+    if mode in ("-h", "--help", "help"):
+        print("Usage: cx wifi [list|status|on|off|disconnect|connect SSID|forget SSID|settings]")
+        return 0
+    if mode == "settings":
+        return subprocess.call(["open", "x-apple.systempreferences:com.apple.wifi-settings-extension"])
+    if not mode and not sys.stdin.isatty():
+        mode = "list"
+    if mode == "list":
+        points = mac_wifi_networks()
+        if points is None:
+            return 1
+        for point in points:
+            print(mac_wifi_label(point))
+        return 0
+    if mode == "disconnect":
+        result = run_mac_native(["wifi-disconnect"])
+        return result.returncode if result else 1
+
+    device = corex_macos.wifi_device()
+    if not device:
+        log_error("No macOS Wi-Fi hardware port was detected.")
+        return 1
+    if mode in ("on", "off"):
+        return subprocess.call(["networksetup", "-setairportpower", device, mode])
+    if mode == "status":
+        subprocess.run(["networksetup", "-getairportpower", device])
+        if corex_macos.output("xcrun", "--find", "swiftc"):
+            run_mac_native(["wifi-status"], timeout=20)
+        else:
+            subprocess.run(["networksetup", "-getairportnetwork", device])
+        return subprocess.call(["ifconfig", device])
+    if mode in ("connect", "forget") and len(args) != 2:
+        log_error(f"Usage: cx wifi {mode} SSID")
+        return 2
+    if mode == "forget":
+        return subprocess.call(["networksetup", "-removepreferredwirelessnetwork", device, args[1]])
+    if mode in ("", "connect"):
+        points = mac_wifi_networks()
+        if points is None:
+            return 1
+        if mode == "connect":
+            point = next((point for point in points if point["ssid"] == args[1]), None)
+            if point is None:
+                log_error("SSID is unavailable. Use cx wifi settings for hidden or enterprise networks.")
+                return 1
+        else:
+            items = [f"{idx}\t{mac_wifi_label(point)}" for idx, point in enumerate(points)]
+            if not items:
+                log_warn("No visible networks. Check Wi-Fi power and Location Services.")
+                return 1
+            chosen = run_fzf(
+                items, prompt="Wi-Fi networks > ",
+                extra_args=["--delimiter=\t", "--with-nth=2.."], header="Enter: join network",
+            )
+            if not chosen:
+                return 0
+            point = points[int(chosen[0].split("\t", 1)[0])]
+        if point["secure"] and not sys.stdin.isatty():
+            log_error("A terminal is required to enter the Wi-Fi passphrase.")
+            return 1
+        from getpass import getpass
+        password = getpass("Wi-Fi passphrase: ") if point["secure"] else ""
+        result = run_mac_native(
+            ["wifi-join", point["ssid"], point.get("bssid") or ""],
+            input=password + "\n", text=True, timeout=60,
+        )
+        if result and result.returncode == 0:
+            log_success(f"Joined {point['ssid']!r}.")
+            return 0
+        log_warn("Use cx wifi settings for enterprise, hidden, or managed networks.")
+        return 1
+
+    log_error("Unknown Wi-Fi action. See cx wifi --help.")
+    return 2
+
+
+def builtin_mac_port_audit():
+    lines = []
+    for args in (["-iTCP", "-sTCP:LISTEN"], ["-iUDP"]):
+        result = corex_macos.output("lsof", "-nP", *args)
+        lines.extend(result.splitlines()[1:])
+    if not lines:
+        log_info("No listening TCP or bound UDP sockets visible to this user.")
+        return
+    if not sys.stdin.isatty():
+        print("\n".join(lines))
+        return
+    selection = run_fzf(lines, prompt="Listening sockets > ", header="Enter: select process to stop")
+    if selection:
+        pid = selection[0].split()[1]
+        if pid.isdecimal() and int(pid) > 1 and prompt_user(f"Send SIGTERM to PID {pid}? [y/N] ", "n").lower() in ("y", "yes"):
+            handle_proc_signal(pid, "term")
+
+
+def builtin_mac_update(args):
+    brew = shutil.which("brew")
+    if "--preview" in args:
+        if brew:
+            print("Homebrew updates", flush=True)
+            subprocess.run([brew, "outdated"], timeout=10)
+        print("Run cx sys-update --os --preview to check Apple Software Update.")
+        if "--os" in args:
+            subprocess.run(["softwareupdate", "--list"])
+        return
+    if brew and "--os" not in args:
+        options = ["--no-ask"] if "-y" in args or "--yes" in args else []
+        if subprocess.run([brew, "update"]).returncode == 0:
+            return subprocess.call([brew, "upgrade", *options])
+        return 1
+    elif "--os" not in args:
+        log_info("Homebrew is unavailable. Opening Apple Software Update.")
+    if "--os" in args or not brew:
+        open_url("x-apple.systempreferences:com.apple.Software-Update-Settings.extension")
+
+
+def builtin_mac_power(args):
+    if not args:
+        subprocess.run(["pmset", "-g", "custom"])
+        if not sys.stdin.isatty():
+            return 0
+        args = run_fzf(["automatic", "low"], prompt="Power mode > ")
+    if not args:
+        return 0
+    levels = {"automatic": "0", "low": "1"}
+    if args[0] not in levels:
+        log_error("Usage: cx cpu-gov [automatic|low]")
+        return 2
+    return subprocess.call(["sudo", "pmset", "-a", "lowpowermode", levels[args[0]]])
+
+
+def builtin_mac_clipboard(args):
+    if "--capture" in args:
+        text = corex_macos.output("pbpaste")
+        if text:
+            save_mac_clipboard(text)
+        return
+    if "--clear" in args:
+        MAC_CLIPBOARD_FILE.unlink(missing_ok=True)
+        return
+    try:
+        entries = json.loads(MAC_CLIPBOARD_FILE.read_text())
+    except (OSError, ValueError):
+        entries = []
+    if not entries:
+        log_info("No CoreX clipboard history. Run cx clip-hist --capture to save the current pasteboard.")
+        return
+    if not sys.stdin.isatty():
+        log_error("Clipboard history selection requires a terminal.")
+        return
+    rows = [f"{i}\t{entry.encode('unicode_escape').decode()[:120]}" for i, entry in enumerate(entries)]
+    selected = run_fzf(rows, prompt="Clipboard history > ", extra_args=["--delimiter=\t", "--with-nth=2.."])
+    if selected:
+        copy_to_clipboard(entries[int(selected[0].split("\t", 1)[0])])
+
+
+def builtin_mac_snapshots():
+    snapshots = [
+        snapshot for snapshot in corex_macos.output("tmutil", "listlocalsnapshots", "/").splitlines()
+        if snapshot.startswith("com.apple.")
+    ]
+    if not snapshots:
+        log_info("No local Time Machine or macOS update snapshots were found.")
+        return
+    if not sys.stdin.isatty():
+        print("\n".join(snapshots))
+        return
+    selected = run_fzf(snapshots, prompt="APFS snapshot > ")
+    if selected:
+        print(selected[0])
+        print("To restore files from Time Machine snapshots, use the Time Machine browser.")
+
+
+def builtin_mac_vulkan():
+    homes = (
+        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")),
+        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")),
+        Path("/etc"), Path("/usr/local/etc"), Path("/usr/local/share"),
+        Path("/opt/homebrew/etc"), Path("/opt/homebrew/share"), Path("/usr/share"),
+    )
+    manifests = sorted({p for home in homes for p in (home / "vulkan").glob("*/*.json")})
+    for manifest in manifests:
+        print(manifest)
+    if not manifests:
+        log_info("No Vulkan layer or driver manifests found in the standard macOS loader paths.")
+    if shutil.which("vulkaninfo"):
+        subprocess.run(["vulkaninfo", "--summary"])
+
+
+def mac_platform_builtins():
+    return {
+        "mac-volume", "mac-native", "mac-snapshots", "mac-power", "mac-wifi-scan",
+        "mac-clipboard", "mac-trash", "mac-vulkan", "mac-edid", "mac-metal-hud",
+        "mac-resample", "mac-perf", "ollama-start", "comfy-stop", "mac-display", "mac-noise-gate",
+    }
+
+
+def dispatch_mac_builtin(name, args, cfg):
+    if name == "mac-native":
+        if not args or args[0] not in ("extend", "mirror", "audio-latency", "metal-benchmark"):
+            return 2
+        result = run_mac_native(args)
+        return result.returncode if result else 1
+    if name == "mac-display":
+        if not args:
+            return subprocess.call(["system_profiler", "SPDisplaysDataType"])
+        result = run_mac_native(["refresh-rate", *args])
+        return result.returncode if result else 1
+    if name == "mac-noise-gate":
+        if len(args) != 2:
+            print("Usage: cx noise-gate input.wav output.wav")
+            return 0 if not args else 2
+        source, target = (str(Path(arg).resolve()) for arg in args)
+        return subprocess.call(["ffmpeg", "-n", "-i", source, "-af", "agate=threshold=0.025:ratio=4", target])
+    if name == "mac-wifi-scan":
+        return builtin_mac_wifi(["list"])
+    if name == "mac-volume":
+        if not args:
+            return subprocess.call(["osascript", "-e", "get volume settings"])
+        if len(args) != 1 or not re.fullmatch(r"[0-9]{1,3}", args[0]) or int(args[0]) > 100:
+            log_error("Usage: cx pw-volume [0–100]")
+            return 2
+        return subprocess.call(["osascript", "-e", f"set volume output volume {int(args[0])}"])
+    if name == "mac-power":
+        return builtin_mac_power(args)
+    if name == "mac-snapshots":
+        builtin_mac_snapshots()
+    elif name == "mac-clipboard":
+        builtin_mac_clipboard(args)
+    elif name == "mac-trash":
+        trash = Path.home() / ".Trash"
+        if not trash.exists():
+            log_info("No startup disk Trash folder found.")
+            return 0
+        for item in trash.iterdir():
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+        log_success("Startup disk Trash emptied.")
+    elif name == "mac-vulkan":
+        builtin_mac_vulkan()
+    elif name == "mac-edid":
+        registry = corex_macos.output("ioreg", "-l", "-w", "0")
+        edids = sorted(set(re.findall(r'"IODisplayEDID"\s*=\s*<([0-9a-fA-F]+)>', registry)))
+        if not edids:
+            log_info("The display driver did not publish raw EDID. Showing system display information.")
+            return subprocess.call(["system_profiler", "SPDisplaysDataType"])
+        for edid in edids:
+            print(edid)
+    elif name == "mac-metal-hud":
+        if not args:
+            print("Usage: cx mangohud-config /path/to/metal-executable [args...]")
+            return 0
+        return subprocess.call(args, env={**os.environ, "MTL_HUD_ENABLED": "1"})
+    elif name == "mac-resample":
+        if not args:
+            print("Usage: cx audio-resample-bench input.wav [output-sample-rate]")
+            return 0
+        rate = args[1] if len(args) > 1 else "48000"
+        if not re.fullmatch(r"[1-9][0-9]{0,5}", rate):
+            log_error("Expected a positive sample rate in Hz.")
+            return 2
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            start = time.monotonic()
+            code = subprocess.call(["afconvert", "-f", "WAVE", "-d", f"LEI16@{rate}",
+                                    str(Path(args[0]).resolve()), f"{directory}/output.wav"])
+            if code == 0:
+                print(f"Converted to {rate} Hz in {time.monotonic() - start:.3f} seconds.")
+            return code
+    elif name == "mac-perf":
+        if not args:
+            print("Usage: cx perf-stat command [args...]")
+            return 0
+        return subprocess.call(["/usr/bin/time", "-l", "--", *args])
+    elif name == "ollama-start":
+        if corex_macos.output("ollama", "list"):
+            log_info("Ollama is already running.")
+        else:
+            log_path = STATE_FILE.with_name("ollama.log")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a") as handle:
+                subprocess.Popen(["ollama", "serve"], stdin=subprocess.DEVNULL, stdout=handle,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+            log_info(f"Started Ollama in the background. Log: {log_path}")
+    elif name == "comfy-stop":
+        listeners = corex_macos.output("lsof", "-t", f"-iTCP:{cfg.comfyui_port}", "-sTCP:LISTEN")
+        stopped = False
+        for pid in listeners.splitlines():
+            if not pid.isdecimal() or int(pid) < 2:
+                continue
+            command = corex_macos.output("ps", "-ww", "-p", pid, "-o", "command=")
+            cwd = corex_macos.output("lsof", "-a", "-p", pid, "-d", "cwd", "-Fn")
+            if "main.py" in command and f"n{cfg.comfyui_path.resolve()}" in cwd.splitlines():
+                os.kill(int(pid), signal.SIGTERM)
+                stopped = True
+        if not stopped:
+            log_error("No ComfyUI listener matched the configured directory and port.")
+            return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -7719,6 +8073,8 @@ def render_wifi_preview(target_ssid: str, target_bssid: str):
 
 def builtin_wifi(extra_args: Optional[List[str]] = None):
     args = extra_args or []
+    if IS_MACOS:
+        return builtin_mac_wifi(extra_args or [])
     if not shutil.which("nmcli"):
         log_error("NetworkManager CLI (nmcli) is required for Wi-Fi management. Install: sudo pacman -S networkmanager")
         return
@@ -7864,7 +8220,7 @@ def builtin_wifi(extra_args: Optional[List[str]] = None):
         log_warn("No wireless networks found nearby.")
         return
 
-    self_exe = os.path.abspath(sys.argv[0])
+    self_exe = self_command()
     fzf_lines = []
     for n in networks:
         in_use_sym = "★" if n["in_use"] else "•"
@@ -7873,7 +8229,7 @@ def builtin_wifi(extra_args: Optional[List[str]] = None):
         fzf_lines.append(f"{in_use_sym}\t{n['ssid']}\t{sig}%\t{n['bars']}\t{freq_band} Ch{n['chan']}\t{n['security']}\t{n['bssid']}")
 
     fzf_input = "\n".join(fzf_lines)
-    preview_cmd = f"python3 '{self_exe}' __preview_wifi {{2}} {{7}}"
+    preview_cmd = f"{self_exe} __preview_wifi {{2}} {{7}}"
     fzf_cmd = [
         "fzf",
         "--delimiter=\t",
@@ -7940,6 +8296,26 @@ def render_proc_preview(pid_str: str):
     if not pid_str.isdigit():
         return
     pid = int(pid_str)
+    if IS_MACOS:
+        details = corex_macos.output("ps", "-ww", "-p", str(pid), "-o",
+                                     "pid,ppid,user,stat,nice,%cpu,%mem,rss,vsz,etime,command")
+        if not details:
+            log_warn(f"Process {pid} is no longer available.")
+            return
+        print(box_header(f"PROCESS FORENSICS [PID: {pid}]"))
+        print(details)
+        print("\nRSS and VSZ are in KiB.")
+        files = corex_macos.output("lsof", "-a", "-nP", "-p", str(pid), timeout=2)
+        sockets = corex_macos.output("lsof", "-a", "-nP", "-p", str(pid), "-i", timeout=2)
+        if files:
+            print("\nOPEN FILES")
+            print("\n".join(files.splitlines()[:12]))
+        if sockets:
+            print("\nACTIVE SOCKETS")
+            print("\n".join(sockets.splitlines()[:10]))
+        print(box_footer())
+        return
+
     proc_dir = Path(f"/proc/{pid}")
     if not proc_dir.exists():
         print(box_header(f"PROCESS FORENSICS [PID: {pid}]"))
@@ -8081,6 +8457,8 @@ def handle_proc_signal(pid_str: str, sig_name: str):
     if not pid_str.isdigit():
         return
     pid = int(pid_str)
+    if pid < 2:
+        return
     sig_map = {
         "kill": signal.SIGKILL,
         "term": signal.SIGTERM,
@@ -8129,18 +8507,24 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         target = args[0]
         sub_flags = args[1:]
 
-        target_pid = None
         if target.isdigit():
             target_pid = int(target)
         else:
             matches = []
-            for p in Path("/proc").glob("[0-9]*"):
-                try:
-                    p_name = (p / "comm").read_text().strip()
-                    if target.lower() in p_name.lower():
-                        matches.append((int(p.name), p_name))
-                except Exception:
-                    continue
+            if IS_MACOS:
+                rows = corex_macos.output("ps", "-Ac", "-o", "pid=,comm=").splitlines()
+                for row in rows:
+                    fields = row.strip().split(None, 1)
+                    if len(fields) == 2 and fields[0].isdigit() and target.lower() in fields[1].lower():
+                        matches.append((int(fields[0]), fields[1]))
+            else:
+                for proc_dir in Path("/proc").glob("[0-9]*"):
+                    try:
+                        name = (proc_dir / "comm").read_text().strip()
+                    except OSError:
+                        continue
+                    if target.lower() in name.lower():
+                        matches.append((int(proc_dir.name), name))
             if not matches:
                 log_error(f"No active process found matching '{target}'.")
                 return
@@ -8153,6 +8537,9 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
                 print(f" Specify the exact PID: cx proc <PID>\n")
                 return
 
+        if target_pid < 2:
+            log_error("Select a process ID greater than 1.")
+            return
         if "--kill" in sub_flags:
             os.kill(target_pid, signal.SIGKILL)
             log_success(f"Sent SIGKILL (9) to PID {target_pid}.")
@@ -8181,15 +8568,22 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         return
 
     if not shutil.which("fzf"):
-        log_error("fzf is required for interactive process explorer. Install: sudo pacman -S fzf")
+        log_error("fzf is required for interactive process explorer. Install: " + get_install_hint("fzf"))
         return
 
-    self_exe = os.path.abspath(sys.argv[0])
-    ps_cmd = "ps -eo pid:7,user:10,%cpu:6,%mem:6,nlwp:5,stat:5,comm --sort=-%cpu"
-    preview_cmd = f"python3 '{self_exe}' __preview_proc {{1}}"
+    self_exe = self_command()
+    ps_cmd = (
+        "ps -Arc -o pid,user,%cpu,%mem,stat,comm" if IS_MACOS
+        else "ps -eo pid:7,user:10,%cpu:6,%mem:6,nlwp:5,stat:5,comm --sort=-%cpu"
+    )
+    if not sys.stdin.isatty():
+        subprocess.run(ps_cmd.split())
+        return
+    preview_cmd = f"{self_exe} __preview_proc {{1}}"
     fzf_cmd = [
         "fzf",
         "--header-lines=1",
+        f"--with-shell={ACTION_SHELL} -c",
         "--prompt=  ◈ Process Forensics ❯ ",
         "--header= [Enter] Actions Menu  │  [^K] Kill  │  [^T] Term  │  [^P] Freeze  │  [^R] Resume ",
         "--header-label= PROCESS INSPECTOR ",
@@ -8199,10 +8593,10 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         "--border-label-pos=3",
         "--preview", preview_cmd,
         "--preview-window=right:48%:border-rounded:wrap",
-        f"--bind=ctrl-k:execute-silent(python3 '{self_exe}' __proc_signal kill {{1}})+reload({ps_cmd})",
-        f"--bind=ctrl-t:execute-silent(python3 '{self_exe}' __proc_signal term {{1}})+reload({ps_cmd})",
-        f"--bind=ctrl-p:execute-silent(python3 '{self_exe}' __proc_signal freeze {{1}})+reload({ps_cmd})",
-        f"--bind=ctrl-r:execute-silent(python3 '{self_exe}' __proc_signal resume {{1}})+reload({ps_cmd})",
+        f"--bind=ctrl-k:execute-silent({self_exe} __proc_signal kill {{1}})+reload({ps_cmd})",
+        f"--bind=ctrl-t:execute-silent({self_exe} __proc_signal term {{1}})+reload({ps_cmd})",
+        f"--bind=ctrl-p:execute-silent({self_exe} __proc_signal freeze {{1}})+reload({ps_cmd})",
+        f"--bind=ctrl-r:execute-silent({self_exe} __proc_signal resume {{1}})+reload({ps_cmd})",
         "--height=90%",
     ]
     try:
@@ -8212,15 +8606,15 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         if fzf_proc.returncode != 0 or not out.strip():
             return
         selected_pid = out.strip().split()[0]
-        if not selected_pid.isdigit():
+        if not selected_pid.isdigit() or int(selected_pid) < 2:
             return
 
         print(f"\n {Style.BOLD}Process Selected: PID {Style.CYAN}{selected_pid}{Style.RESET}")
         print(f"  [1] View Full Deep Forensic Card")
         print(f"  [2] Terminate Gracefully (SIGTERM - 15)")
         print(f"  [3] Force Kill (SIGKILL - 9)")
-        print(f"  [4] Pause / Freeze Execution (SIGSTOP - 19)")
-        print(f"  [5] Resume Frozen Execution (SIGCONT - 18)")
+        print(f"  [4] Pause / Freeze Execution (SIGSTOP)")
+        print(f"  [5] Resume Frozen Execution (SIGCONT)")
         print(f"  [6] Change Priority (Renice)")
         print(f"  [Q] Exit")
         ans = input(" Select action [1-6, Q]: ").strip().lower()
@@ -8277,7 +8671,7 @@ def _format_media_duration(sec_val) -> str:
 def builtin_media_info(target_file: Optional[str] = None, extra_args: Optional[List[str]] = None):
     args = extra_args or []
     if not shutil.which("ffprobe"):
-        log_error("ffprobe is required for media forensics. Install: sudo pacman -S ffmpeg")
+        log_error("ffprobe is required for media forensics. Install: " + get_install_hint("ffmpeg"))
         return
 
     path_str = target_file
@@ -8472,492 +8866,6 @@ def builtin_media_info(target_file: Optional[str] = None, extra_args: Optional[L
 
 
 # ---------------------------------------------------------------------------
-# BACKGROUND SYSTEMD UNIT MANAGER & DAEMON ENGINE
-# ---------------------------------------------------------------------------
-def _resolve_bg_unit_name(target: str) -> str:
-    """Normalize input into a full corex-*.service unit name."""
-    t = target.strip()
-    if not t.endswith(".service"):
-        t = f"{t}.service"
-    if not t.startswith("corex-"):
-        t = f"corex-{t}"
-    return t
-
-
-def _get_corex_bg_units() -> List[Dict[str, Any]]:
-    """Scan and retrieve all transient and persistent CoreX background units."""
-    if not shutil.which("systemctl"):
-        return []
-    res = subprocess.run(
-        ["systemctl", "--user", "list-units", "corex-*", "--all", "--no-legend", "--plain", "-l"],
-        capture_output=True, text=True
-    )
-    units = []
-    seen = set()
-    for line in res.stdout.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split(None, 4)
-        if len(parts) >= 4:
-            uname = parts[0]
-            if uname in seen:
-                continue
-            seen.add(uname)
-            load_st = parts[1]
-            act_st = parts[2]
-            sub_st = parts[3]
-            desc = parts[4] if len(parts) > 4 else ""
-            units.append({
-                "unit": uname,
-                "load": load_st,
-                "active": act_st,
-                "sub": sub_st,
-                "description": desc,
-            })
-    return units
-
-
-def render_bg_preview(unit_name: str):
-    """Render comprehensive live preview card for a background service in fzf."""
-    uname = _resolve_bg_unit_name(unit_name)
-    show_res = subprocess.run(
-        ["systemctl", "--user", "show", uname, "--property=Id,ActiveState,SubState,MainPID,MemoryCurrent,CPUUsageNSec,ActiveEnterTimestamp,Description"],
-        capture_output=True, text=True
-    )
-    props = dict(l.split("=", 1) for l in show_res.stdout.splitlines() if "=" in l)
-    if not props.get("Id") or (props.get("ActiveState") == "inactive" and not props.get("SubState")):
-        print(box_header("BACKGROUND UNIT PREVIEW"))
-        print(f"  {Style.YELLOW}Unit '{uname}' not found or no telemetry available.{Style.RESET}")
-        print(box_footer())
-        return
-
-    active_st = props.get("ActiveState", "unknown")
-    sub_st = props.get("SubState", "unknown")
-    pid = props.get("MainPID", "0")
-    if active_st == "active":
-        badge = f"{Style.GREEN}{Style.BOLD}● ACTIVE ({sub_st}){Style.RESET}"
-    elif active_st == "failed":
-        badge = f"{Style.RED}{Style.BOLD}× FAILED ({sub_st}){Style.RESET}"
-    else:
-        badge = f"{Style.YELLOW}○ {active_st.upper()} ({sub_st}){Style.RESET}"
-
-    mem_raw = props.get("MemoryCurrent", "")
-    mem_disp = "N/A"
-    if mem_raw.isdigit() and int(mem_raw) < 18446744073709551615:
-        b = int(mem_raw)
-        if b >= 1024**3:
-            mem_disp = f"{b / (1024**3):.2f} GB"
-        elif b >= 1024**2:
-            mem_disp = f"{b / (1024**2):.1f} MB"
-        elif b >= 1024:
-            mem_disp = f"{b / 1024:.0f} KB"
-        else:
-            mem_disp = f"{b} B"
-
-    cpu_raw = props.get("CPUUsageNSec", "")
-    cpu_disp = "N/A"
-    if cpu_raw.isdigit():
-        sec = int(cpu_raw) / 1e9
-        if sec >= 60:
-            cpu_disp = f"{int(sec // 60)}m {sec % 60:.1f}s"
-        elif sec >= 1:
-            cpu_disp = f"{sec:.2f}s"
-        else:
-            cpu_disp = f"{sec * 1000:.1f}ms"
-
-    started = props.get("ActiveEnterTimestamp", "N/A")
-    desc = props.get("Description", "")
-    if desc.startswith("[systemd-run] "):
-        desc = desc[14:]
-
-    print(box_header(f"BACKGROUND UNIT: {uname}"))
-    print(f"  • {Style.BOLD}Service Unit:{Style.RESET}    {Style.WHITE}{Style.BOLD}{uname}{Style.RESET}")
-    print(f"  • {Style.BOLD}Unit Status:{Style.RESET}     {badge}")
-    print(f"  • {Style.BOLD}Process ID:{Style.RESET}      {Style.CYAN}{pid}{Style.RESET}")
-    print(f"  • {Style.BOLD}Memory Footprint:{Style.RESET} {Style.GREEN}{mem_disp}{Style.RESET}")
-    print(f"  • {Style.BOLD}CPU Consumed:{Style.RESET}     {Style.YELLOW}{cpu_disp}{Style.RESET}")
-    print(f"  • {Style.BOLD}Active Since:{Style.RESET}     {started}")
-    if desc:
-        print(f"  • {Style.BOLD}Command Exec:{Style.RESET}     {Style.GRAY}{desc[:120]}{Style.RESET}")
-
-    # Tail recent journal lines
-    log_res = subprocess.run(
-        ["journalctl", "--user", "-u", uname, "-n", "8", "--no-pager"],
-        capture_output=True, text=True
-    )
-    lines = [l for l in log_res.stdout.splitlines() if l.strip()]
-    if lines:
-        print(f"\n  {Style.BOLD}RECENT JOURNAL LOGS:{Style.RESET}")
-        for l in lines[-8:]:
-            disp_l = l if len(l) < 140 else l[:137] + "..."
-            print(f"   {Style.DARK_GRAY}│{Style.RESET} {disp_l}")
-
-    print(f"\n  {Style.DARK_GRAY}Hotkeys: [^L] Tail Logs  [^S] Status  [^R] Restart  [^X] Stop{Style.RESET}")
-    print(box_footer())
-
-
-def builtin_bg(extra_args: Optional[List[str]] = None):
-    """First-class interactive background service manager and CLI controller."""
-    args = extra_args or []
-
-    if not shutil.which("systemctl"):
-        log_error("systemctl is required for managing background units.")
-        return
-
-    # Help flag
-    if args and args[0] in ("-h", "--help", "help"):
-        print(box_header("COREX BACKGROUND DAEMON & UNIT MANAGER"))
-        print(f"""
- {Style.BOLD}USAGE:{Style.RESET}
-   cx bg                           Launch interactive background unit cockpit
-   cx bg run <file.kr> [args...]   Run an embedded Kiro script in the background
-   cx bg list, ls                  List active background services in clean table
-   cx bg logs, log <unit>          Tail live journalctl logs for background unit
-   cx bg status, info <unit>       Inspect detailed systemd status & resource usage
-   cx bg restart <unit>            Restart background unit
-   cx bg stop, kill <unit>         Stop background unit
-   cx --bg <command> [args...]     Run any command detached in background
-""")
-        print(box_footer())
-        return
-
-    # CLI subcommands: logs
-    if args and args[0] in ("logs", "log", "-f"):
-        if len(args) < 2:
-            units = _get_corex_bg_units()
-            if not units:
-                log_warn("No active background units to view logs for.")
-                return
-            target_unit = units[0]["unit"]
-        else:
-            target_unit = _resolve_bg_unit_name(args[1])
-        log_info(f"Tailing live journal logs for {target_unit} (Press Ctrl+C to exit)...")
-        try:
-            subprocess.run(["journalctl", "--user", "-u", target_unit, "-f"])
-        except KeyboardInterrupt:
-            pass
-        return
-
-    # CLI subcommands: status / info
-    if args and args[0] in ("status", "info"):
-        if len(args) < 2:
-            units = _get_corex_bg_units()
-            if not units:
-                log_warn("No active background units found.")
-                return
-            target_unit = units[0]["unit"]
-        else:
-            target_unit = _resolve_bg_unit_name(args[1])
-        subprocess.run(["systemctl", "--user", "status", target_unit])
-        return
-
-    # CLI subcommands: restart
-    if args and args[0] in ("restart", "reboot"):
-        if len(args) < 2:
-            log_error("Usage: cx bg restart <unit>")
-            return
-        target_unit = _resolve_bg_unit_name(args[1])
-        res = subprocess.run(["systemctl", "--user", "restart", target_unit])
-        if res.returncode == 0:
-            log_success(f"Restarted background unit: {target_unit}")
-        else:
-            log_error(f"Failed to restart unit: {target_unit}")
-        return
-
-    # CLI subcommands: stop / kill
-    if args and args[0] in ("stop", "kill", "down"):
-        if len(args) < 2:
-            log_error("Usage: cx bg stop <unit>")
-            return
-        target_unit = _resolve_bg_unit_name(args[1])
-        res = subprocess.run(["systemctl", "--user", "stop", target_unit])
-        if res.returncode == 0:
-            subprocess.run(["systemctl", "--user", "reset-failed", target_unit], capture_output=True)
-            log_success(f"Stopped background unit: {target_unit}")
-        else:
-            log_error(f"Failed to stop unit: {target_unit}")
-        return
-
-    # CLI subcommands: list / ls
-    if args and args[0] in ("list", "ls"):
-        units = _get_corex_bg_units()
-        print(box_header("ACTIVE BACKGROUND SERVICES"))
-        if not units:
-            print(f"  {Style.GRAY}No active background units found (corex-*.service).{Style.RESET}")
-            print(f"  {Style.DARK_GRAY}Tip: Run any command with '--bg' to detach it (e.g. 'cx --bg serve-dir'){Style.RESET}")
-            print(box_footer())
-            return
-
-        print(f" {'UNIT':<34} {'STATUS':<12} {'PID':<8} {'MEMORY':<10} {'CPU':<10} {'ACTIVE SINCE'}")
-        print(f" {Style.DARK_GRAY}{'─' * 88}{Style.RESET}")
-        for u in units:
-            uname = u["unit"]
-            show_res = subprocess.run(
-                ["systemctl", "--user", "show", uname, "--property=ActiveState,SubState,MainPID,MemoryCurrent,CPUUsageNSec,ActiveEnterTimestamp"],
-                capture_output=True, text=True
-            )
-            props = dict(l.split("=", 1) for l in show_res.stdout.splitlines() if "=" in l)
-            pid = props.get("MainPID", "-")
-            mem_raw = props.get("MemoryCurrent", "")
-            mem_disp = "-"
-            if mem_raw.isdigit() and int(mem_raw) < 18446744073709551615:
-                b = int(mem_raw)
-                mem_disp = f"{b / (1024**2):.1f} MB" if b >= 1024**2 else f"{b / 1024:.0f} KB"
-            cpu_raw = props.get("CPUUsageNSec", "")
-            cpu_disp = "-"
-            if cpu_raw.isdigit():
-                sec = int(cpu_raw) / 1e9
-                cpu_disp = f"{sec:.1f}s" if sec >= 1 else f"{sec * 1000:.0f}ms"
-            started = props.get("ActiveEnterTimestamp", "")
-            time_part = started.split()[1] if len(started.split()) > 1 else started
-            st_col = Style.GREEN if u["active"] == "active" else (Style.RED if u["active"] == "failed" else Style.YELLOW)
-            status_str = f"{st_col}{u['sub']}{Style.RESET}"
-            print(f" {uname[:33]:<34} {status_str:<21} {pid:<8} {mem_disp:<10} {cpu_disp:<10} {time_part}")
-        print(box_footer())
-        return
-
-    # Interactive Cockpit
-    units = _get_corex_bg_units()
-    if not units:
-        print(box_header("COREX BACKGROUND DAEMON & UNIT MANAGER"))
-        print(f"  {Style.GRAY}No active background units found (corex-*.service).{Style.RESET}\n")
-        print(f"  {Style.DARK_GRAY}To detach any command into background execution:{Style.RESET}")
-        print(f"    ❯ {Style.WHITE}cx --bg <command> [args...]{Style.RESET}")
-        print(f"    Example: {Style.CYAN}cx --bg serve-dir{Style.RESET} or {Style.CYAN}cx --bg comfy-boot{Style.RESET}\n")
-        print(box_footer())
-        return
-
-    # Check for fzf
-    if not shutil.which("fzf") or not sys.stdin.isatty():
-        builtin_bg(["list"])
-        return
-
-    self_exe = os.path.abspath(sys.argv[0])
-    fzf_lines = []
-    for u in units:
-        uname = u["unit"]
-        show_res = subprocess.run(
-            ["systemctl", "--user", "show", uname, "--property=ActiveState,SubState,MainPID,MemoryCurrent,CPUUsageNSec,ActiveEnterTimestamp,Description"],
-            capture_output=True, text=True
-        )
-        props = dict(l.split("=", 1) for l in show_res.stdout.splitlines() if "=" in l)
-        pid = props.get("MainPID", "-")
-        mem_raw = props.get("MemoryCurrent", "")
-        mem_disp = "-"
-        if mem_raw.isdigit() and int(mem_raw) < 18446744073709551615:
-            b = int(mem_raw)
-            mem_disp = f"{b / (1024**2):.1f} MB" if b >= 1024**2 else f"{b / 1024:.0f} KB"
-        cpu_raw = props.get("CPUUsageNSec", "")
-        cpu_disp = "-"
-        if cpu_raw.isdigit():
-            sec = int(cpu_raw) / 1e9
-            cpu_disp = f"{sec:.1f}s" if sec >= 1 else f"{sec * 1000:.0f}ms"
-        started = props.get("ActiveEnterTimestamp", "")
-        time_part = started.split()[1] if len(started.split()) > 1 else started
-        desc = props.get("Description", "")
-        if desc.startswith("[systemd-run] "):
-            desc = desc[14:]
-        fzf_lines.append(f"{uname}\t{u['sub']}\t{pid}\t{mem_disp}\t{cpu_disp}\t{time_part}\t{desc}")
-
-    fzf_input = "\n".join(fzf_lines)
-    preview_cmd = f"python3 '{self_exe}' __preview_bg {{1}}"
-    fzf_cmd = [
-        "fzf",
-        "--delimiter=\t",
-        "--with-nth=1,2,3,4,5,6",
-        "--prompt=  ◈ Select Background Unit ❯ ",
-        "--header= [Enter] Actions  │  [^L] Logs  │  [^S] Status  │  [^R] Restart  │  [^X] Stop  │  [ESC] Exit ",
-        "--header-label= COREX BACKGROUND SERVICES ",
-        "--header-label-pos=3",
-        "--border=rounded",
-        "--border-label= CoreX Daemon Studio ",
-        "--border-label-pos=3",
-        "--preview", preview_cmd,
-        "--preview-window=right:50%:border-rounded:wrap",
-        f"--bind=ctrl-l:execute(journalctl --user -u {{1}} -n 100 -f)",
-        f"--bind=ctrl-s:execute(systemctl --user status {{1}})",
-        f"--bind=ctrl-r:execute-silent(systemctl --user restart {{1}})",
-        f"--bind=ctrl-x:execute-silent(systemctl --user stop {{1}})",
-        "--height=85%",
-    ]
-    try:
-        proc = subprocess.Popen(fzf_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        out, _ = proc.communicate(input=fzf_input)
-        if proc.returncode != 0 or not out.strip():
-            return
-        selected_parts = out.strip().split("\t")
-        selected_unit = selected_parts[0]
-
-        print(f"\n {Style.BOLD}Background Unit Selected:{Style.RESET} {Style.CYAN}{selected_unit}{Style.RESET}")
-        print(f"  [1] Tail Live Logs (journalctl --user -u {selected_unit} -f)")
-        print(f"  [2] Inspect Full Systemd Status & Resource Usage")
-        print(f"  [3] Restart Unit")
-        print(f"  [4] Stop Unit")
-        print(f"  [Q] Exit")
-        ans = input(f" Select action [1-4, Q]: ").strip().lower()
-        if ans == "1":
-            builtin_bg(["logs", selected_unit])
-        elif ans == "2":
-            builtin_bg(["status", selected_unit])
-        elif ans == "3":
-            builtin_bg(["restart", selected_unit])
-        elif ans == "4":
-            builtin_bg(["stop", selected_unit])
-    except KeyboardInterrupt:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# USER CUSTOM ACTIONS & OVERRIDES EXPLORER
-# ---------------------------------------------------------------------------
-def builtin_custom(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
-    """List, inspect, and manage user-defined custom actions and overrides."""
-    args = extra_args or []
-
-    default_path = get_default_config_path()
-    default_cmds = {}
-    if default_path and default_path.exists():
-        try:
-            import tomllib
-            with open(default_path, "rb") as df:
-                d_data = tomllib.load(df)
-            default_cmds = d_data.get("commands", {})
-        except Exception:
-            pass
-
-    user_cmds = {}
-    disabled_cmds = []
-    overrides = {}
-    if CONFIG_FILE.exists():
-        try:
-            import tomllib
-            with open(CONFIG_FILE, "rb") as uf:
-                u_data = tomllib.load(uf)
-            for ucid, ucdef in u_data.get("commands", {}).items():
-                if ucdef.get("disabled") is True or str(ucdef.get("disabled")).lower() in ("true", "1", "yes"):
-                    disabled_cmds.append(ucid)
-                elif ucid not in default_cmds:
-                    user_cmds[ucid] = ucdef
-                else:
-                    diff = {}
-                    d_spec = default_cmds.get(ucid, {})
-                    for fld in ("category", "description", "command", "preview_cmd", "requires_sudo", "confirm", "deps"):
-                        if fld in ucdef and ucdef[fld] != d_spec.get(fld):
-                            diff[fld] = ucdef[fld]
-                    if diff:
-                        overrides[ucid] = diff
-        except Exception:
-            pass
-
-    # Also check cfg.commands for any custom actions not in default_cmds
-    for cid, spec in cfg.commands.items():
-        if cid not in default_cmds and cid not in user_cmds:
-            user_cmds[cid] = {
-                "category": spec.category,
-                "description": spec.description,
-                "command": spec.command,
-                "preview_cmd": spec.preview_cmd,
-                "requires_sudo": spec.requires_sudo,
-                "confirm": spec.confirm,
-                "deps": spec.deps,
-            }
-
-    # CLI subcommands: --list / --raw for scripting
-    if args and args[0] in ("--list", "-l", "--raw"):
-        for cid in sorted(user_cmds.keys()):
-            spec = cfg.commands.get(cid)
-            desc = spec.description if spec else user_cmds[cid].get("description", "")
-            cat = spec.category if spec else user_cmds[cid].get("category", "Custom")
-            print(f"{cid}\t{cat}\t{desc}")
-        return
-
-    # Help
-    if args and args[0] in ("-h", "--help", "help"):
-        print(box_header("USER CUSTOM ACTIONS & OVERRIDES"))
-        print(f"""
- {Style.BOLD}USAGE:{Style.RESET}
-   cx custom                       Interactive custom action browser & launcher
-   cx custom --list, -l            Print tab-delimited list of custom actions
-   cx new [name]                   Create a new custom action via interactive wizard
-   cx builder                      Launch Action Studio to create, edit, or delete actions
-""")
-        print(box_footer())
-        return
-
-    print(box_header("USER CUSTOM ACTIONS & OVERRIDES"))
-    if not user_cmds and not disabled_cmds and not overrides:
-        print(f"  {Style.GRAY}No custom actions or overrides found in {CONFIG_FILE}.{Style.RESET}\n")
-        print(f"  {Style.DARK_GRAY}To create a new custom action:{Style.RESET}")
-        print(f"    ❯ {Style.WHITE}cx new [action-name]{Style.RESET}     (Interactive Wizard)")
-        print(f"    ❯ {Style.WHITE}cx builder{Style.RESET}               (Command Studio Menu)\n")
-        print(f"  {Style.DARK_GRAY}To add an action manually, edit {CONFIG_FILE}:{Style.RESET}")
-        print(f"    {Style.WHITE}[commands.my-task]{Style.RESET}")
-        print(f"    category = \"Daily Driver Quality-of-Life & Crypto/Files\"")
-        print(f"    description = \"My custom routine\"")
-        print(f"    command = \"echo 'Hello CoreX'\"\n")
-        print(box_footer())
-        return
-
-    if user_cmds:
-        print(f"  {Style.BOLD}{Style.WHITE}REGISTERED CUSTOM ACTIONS ({len(user_cmds)}):{Style.RESET}")
-        print(f"  {'ID':<20} {'CATEGORY':<28} {'DESCRIPTION'}")
-        print(f"  {Style.DARK_GRAY}{'─' * 76}{Style.RESET}")
-        for cid in sorted(user_cmds.keys()):
-            spec = cfg.commands.get(cid)
-            cat = (spec.category if spec else user_cmds[cid].get("category", "Custom Actions"))
-            desc = (spec.description if spec else user_cmds[cid].get("description", ""))
-            tag = CATEGORY_TAGS.get(cat, "@custom")
-            t_col = get_tag_color(tag)
-            print(f"  {Style.BOLD}{cid:<20}{Style.RESET} {t_col}{tag:<10}{Style.RESET} {Style.GRAY}{cat[:16]:<17}{Style.RESET} {desc}")
-
-    if overrides:
-        print(f"\n  {Style.BOLD}{Style.YELLOW}BUILT-IN OVERRIDES ({len(overrides)}):{Style.RESET}")
-        for oid in sorted(overrides.keys()):
-            print(f"  • {Style.BOLD}{oid}{Style.RESET}: {Style.CYAN}{list(overrides[oid].keys())}{Style.RESET}")
-
-    if disabled_cmds:
-        print(f"\n  {Style.BOLD}{Style.RED}DISABLED BUILT-IN ACTIONS ({len(disabled_cmds)}):{Style.RESET}")
-        for did in sorted(disabled_cmds):
-            print(f"  • {Style.DARK_GRAY}{did} (hidden from catalog){Style.RESET}")
-
-    print(box_footer())
-
-    # If running interactively with custom commands, offer fzf execution
-    if user_cmds and shutil.which("fzf") and sys.stdin.isatty() and not args:
-        print(f"  {Style.CYAN}Launch interactive picker for custom actions? [Y/n]: {Style.RESET}", end="", flush=True)
-        try:
-            ans = input().strip().lower()
-            if ans in ("", "y", "yes"):
-                self_exe = os.path.abspath(sys.argv[0])
-                fzf_lines = []
-                for cid in sorted(user_cmds.keys()):
-                    spec = cfg.commands.get(cid)
-                    desc = spec.description if spec else ""
-                    cat = spec.category if spec else "Custom Actions"
-                    tag = CATEGORY_TAGS.get(cat, "@custom")
-                    fzf_lines.append(f"{cid}\t{tag}\t{cat}\t{desc}")
-                fzf_cmd = [
-                    "fzf",
-                    "--delimiter=\t",
-                    "--with-nth=1,2,4",
-                    "--prompt=  ◈ Run Custom Action ❯ ",
-                    "--header= [Enter] Execute  │  [ESC] Exit ",
-                    "--border=rounded",
-                    "--border-label= CoreX Custom Actions ",
-                    "--preview", f"python3 '{self_exe}' __preview {{1}}",
-                    "--preview-window=right:48%:border-rounded:wrap",
-                    "--height=70%",
-                ]
-                proc = subprocess.Popen(fzf_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-                out, _ = proc.communicate(input="\n".join(fzf_lines))
-                if proc.returncode == 0 and out.strip():
-                    selected_id = out.strip().split("\t")[0]
-                    execute_command(selected_id, cfg)
-        except KeyboardInterrupt:
-            pass
-
-
-# ---------------------------------------------------------------------------
 # DYNAMIC PREVIEW ENGINE (Internal Callback for FZF)
 # ---------------------------------------------------------------------------
 def render_preview(cmd_id: str, cfg: CoreXConfig):
@@ -8984,6 +8892,11 @@ def render_preview(cmd_id: str, cfg: CoreXConfig):
     freq_str = f"{Style.CYAN}{usage_count} run{'s' if usage_count != 1 else ''}{Style.RESET}"
     print(f"  {Style.BOLD}Status:{Style.RESET}       {pin_badge}  {Style.DARK_GRAY}•{Style.RESET}  {freq_str}")
     print(f"  {Style.BOLD}Category:{Style.RESET}     {t_color}{tag}{Style.RESET} {Style.DARK_GRAY}•{Style.RESET} {Style.GRAY}{spec.category}{Style.RESET}")
+
+    if spec.unavailable:
+        print(f"  {Style.YELLOW}Unavailable on macOS{Style.RESET}")
+        print(f"  {spec.unavailable}")
+        return
 
     if spec.requires_sudo:
         priv_badge = f"{Style.YELLOW}⚡ ROOT (Sudo Required){Style.RESET}"
@@ -9037,7 +8950,10 @@ def render_preview(cmd_id: str, cfg: CoreXConfig):
             print(f"\n{div}")
             print(f"  {Style.BOLD}{Style.PURPLE}LIVE SYSTEM TELEMETRY{Style.RESET}")
             try:
-                res = subprocess.run(pcmd, shell=True, timeout=2.5, capture_output=True, text=True)
+                res = subprocess.run(
+                    pcmd, shell=True, executable=ACTION_SHELL, timeout=2.5,
+                    capture_output=True, text=True,
+                )
                 out_lines = [l for l in res.stdout.splitlines() if l.strip()]
                 if out_lines:
                     for l in out_lines[:10]:
@@ -9069,12 +8985,15 @@ def format_cockpit_items(cfg: CoreXConfig) -> List[str]:
     sorted_cmds = sorted(cfg.commands.values(), key=sort_key)
     items = []
     for c in sorted_cmds:
+        description = f"{c.description} [unavailable on macOS]" if c.unavailable else c.description
         tag = CATEGORY_TAGS.get(c.category, "@misc")
         t_color = get_tag_color(tag)
         has_missing = any(not shutil.which(d) for d in c.deps)
         is_pinned = c.id in pinned_set
 
-        if has_missing:
+        if c.unavailable:
+            badge = f"{Style.GRAY}—{Style.RESET} "
+        elif has_missing:
             badge = f"{Style.RED}▲{Style.RESET} "
         elif is_pinned:
             badge = f"{Style.YELLOW}★{Style.RESET} "
@@ -9101,7 +9020,7 @@ def format_cockpit_items(cfg: CoreXConfig) -> List[str]:
         # 5: subtle vertical separator
         # 6: description (+ @pinned @favorites virtual tag if pinned)
         items.append(
-            f"{c.id}\t{badge}\t{cmd_col}\t{t_color}{tag:<8}{Style.RESET}\t{Style.DARK_GRAY}│{Style.RESET}\t{Style.GRAY}{c.description}{Style.RESET}{pin_tag}"
+            f"{c.id}\t{badge}\t{cmd_col}\t{t_color}{tag:<8}{Style.RESET}\t{Style.DARK_GRAY}│{Style.RESET}\t{Style.GRAY}{description}{Style.RESET}{pin_tag}"
         )
     return items
 
@@ -9111,10 +9030,13 @@ def run_interactive_cockpit(cfg: CoreXConfig, dry_run: bool = False):
     Unified, lightning-fast cockpit with @category fuzzy filtering,
     in-app command builder (Ctrl+N), and favorites/pinning (Tab).
     """
-    self_exe = os.path.abspath(sys.argv[0])
+    if not sys.stdin.isatty():
+        log_error("A terminal is required for the interactive launcher. Use cx --list to browse actions.")
+        sys.exit(1)
+    self_exe = self_command(cfg.source_path)
     items = format_cockpit_items(cfg)
 
-    preview_call = f"python3 '{self_exe}' __preview {{1}}"
+    preview_call = f"{self_exe} __preview {{1}}"
 
     extra = [
         "--delimiter=\t",
@@ -9140,12 +9062,12 @@ def run_interactive_cockpit(cfg: CoreXConfig, dry_run: bool = False):
         "--marker=◈ ",
         "--scrollbar=│",
         "--info=inline-right",
-        f"--bind=tab:execute(python3 '{self_exe}' __toggle_pin {{1}})+reload(python3 '{self_exe}' __fzf_items)",
-        f"--bind=ctrl-n:execute(python3 '{self_exe}' builder)+reload(python3 '{self_exe}' __fzf_items)",
-        f"--bind=ctrl-r:reload(python3 '{self_exe}' __fzf_items)",
-        f"--bind=ctrl-y:execute-silent(python3 '{self_exe}' __get_cmd {{1}} | wl-copy 2>/dev/null || python3 '{self_exe}' __get_cmd {{1}} | xclip -selection clipboard 2>/dev/null)",
-        f"--bind=ctrl-d:execute(python3 '{self_exe}' --dry-run {{1}}; echo; read -n 1 -s -r -p 'Press any key to return...'; echo)",
-        f"--bind=ctrl-e:execute(python3 '{self_exe}' __edit_run {{1}})",
+        f"--bind=tab:execute({self_exe} __toggle_pin {{1}})+reload({self_exe} __fzf_items)",
+        f"--bind=ctrl-n:execute({self_exe} builder)+reload({self_exe} __fzf_items)",
+        f"--bind=ctrl-r:reload({self_exe} __fzf_items)",
+        f"--bind=ctrl-y:execute-silent({self_exe} __copy_cmd {{1}})",
+        f"--bind=ctrl-d:execute({self_exe} --dry-run {{1}}; echo; read -n 1 -s -r -p 'Press any key to return...'; echo)",
+        f"--bind=ctrl-e:execute({self_exe} __edit_run {{1}})",
         "--bind=?:toggle-preview",
     ]
 
@@ -9194,7 +9116,7 @@ def run_kiro_script(arguments: List[str], cfg: CoreXConfig, *,
         library_path = _kiro_library()
         if background:
             argv = ["env", f"CX_KIRO_LIBRARY={library_path}", sys.executable,
-                    str(Path(__file__).resolve()), "--config", str(cfg.config_path),
+                    str(COREX_EXECUTABLE), "--config", str(cfg.source_path or CONFIG_FILE),
                     "__kiro_run", command, str(script), *args]
             shell = f"cd {shlex.quote(os.getcwd())} && exec {shlex.join(argv)}"
             detach_background(command, shell)
@@ -9241,6 +9163,9 @@ def execute_command(
     extra_args: Optional[List[str]] = None,
 ):
     actual_id = COMMAND_ALIASES.get(cmd_id, cmd_id)
+    if actual_id in cfg.disabled_actions:
+        log_error(f"Action '{actual_id}' is disabled in your configuration.")
+        sys.exit(1)
     spec = cfg.commands.get(actual_id)
 
     if not spec:
@@ -9266,13 +9191,21 @@ def execute_command(
             print(f"   {Style.DIM}Run 'cx --list' or 'cx find <query>' to browse available actions.{Style.RESET}\n")
         sys.exit(1)
 
+    if spec.unavailable:
+        log_warn(f"Action '{actual_id}' is unavailable on macOS. {spec.unavailable}")
+        if not dry_run:
+            sys.exit(1)
+        return
+
     if not dry_run:
         record_action_usage(actual_id)
 
     # Dependency check
-    for d in spec.deps:
-        if not shutil.which(d):
-            log_warn(f"Required binary '{d}' is missing! Command may fail. ({get_install_hint(d)})")
+    missing_deps = [dep for dep in spec.deps if not shutil.which(dep)]
+    for dep in missing_deps:
+        log_warn(f"Required binary '{dep}' is missing. ({get_install_hint(dep)})")
+    if IS_MACOS and missing_deps and not dry_run:
+        sys.exit(1)
 
     # Confirmation check
     if spec.confirm and not dry_run:
@@ -9288,7 +9221,6 @@ def execute_command(
 
     # Configured Kiro actions reuse confirmation, aliases and background management.
     if spec.command.split(None, 2)[:2] == ["cx", "kiro"]:
-        import shlex
         try:
             args = shlex.split(spec.command)[2:] + (extra_args or [])
         except ValueError as error:
@@ -9303,115 +9235,211 @@ def execute_command(
 
     # Check built-in dispatch
     if spec.command.startswith("cx __builtin "):
-        builtin_name = spec.command.replace("cx __builtin ", "").strip()
-        args = extra_args or []
+        builtin_name, *default_args = shlex.split(spec.command.removeprefix("cx __builtin "))
+        args = default_args + (extra_args or [])
         if actual_id == "builder" and cmd_id in ("new", "add", "create", "edit", "modify", "delete", "remove", "rm", "test", "validate", "check"):
             args = [cmd_id] + args
         if bg_run:
             # Wrap built-in in detached subshell
-            self_exe = os.path.abspath(sys.argv[0])
-            quoted_args = " ".join([f"'{a}'" if " " in a else a for a in args])
-            bg_cmd = f"python3 '{self_exe}' {actual_id} {quoted_args}"
-            detach_background(actual_id, bg_cmd, dry_run=dry_run)
+            forwarding = shlex.join(["__builtin", builtin_name, *args])
+            detach_background(actual_id, f"{self_command(cfg.source_path)} {forwarding}", dry_run=dry_run)
             return
-        dispatch_builtin(builtin_name, cfg, dry_run=dry_run, extra_args=args)
+        result = dispatch_builtin(builtin_name, cfg, dry_run=dry_run, extra_args=args)
+        if result:
+            sys.exit(result)
         return
 
     # Shell execution
     final_cmd = spec.command
     if extra_args:
-        quoted_args = " ".join([f"'{a}'" if " " in a else a for a in extra_args])
-        final_cmd = f"{final_cmd} {quoted_args}"
+        final_cmd = f"{final_cmd} {shlex.join(extra_args)}"
 
     if spec.requires_sudo and os.geteuid() != 0 and not final_cmd.strip().startswith("sudo"):
         final_cmd = f"sudo {final_cmd}"
-
-    if dry_run:
-        prefix = "[DRY-RUN BG]" if bg_run else "[DRY-RUN]"
-        print(f"{Style.YELLOW}{prefix}{Style.RESET} {Style.BOLD}{final_cmd}{Style.RESET}")
-        return
 
     if bg_run:
         detach_background(actual_id, final_cmd, dry_run=dry_run)
         return
 
+    if dry_run:
+        print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} {Style.BOLD}{final_cmd}{Style.RESET}")
+        return
+
     try:
-        ret = subprocess.run(final_cmd, shell=True)
+        ret = subprocess.run(final_cmd, shell=True, executable=ACTION_SHELL)
         sys.exit(ret.returncode)
     except KeyboardInterrupt:
         sys.exit(130)
 
 
-def detach_background(cmd_id: str, shell_cmd: str, dry_run: bool = False):
-    """Detaches command into a deterministic systemd-run user service or background nohup subshell."""
-    slug = re.sub(r'[^a-zA-Z0-9_-]', '-', cmd_id).strip('-').lower() or "cmd"
-    unit_name = f"corex-{slug}"
-    service_name = f"{unit_name}.service"
-    has_systemd_run = shutil.which("systemd-run") is not None
+def start_background(cmd_id: str, shell_cmd: str, dry_run: bool = False) -> int:
+    import corex_bg
 
-    if has_systemd_run:
-        # Idempotency / Duplicate Guard: check if unit is already active
-        is_active = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", service_name]
-        ).returncode == 0
-
-        if is_active:
-            # Query unit details
-            show_res = subprocess.run(
-                ["systemctl", "--user", "show", service_name, "--property=MainPID,ActiveEnterTimestamp,ActiveState,SubState"],
-                capture_output=True, text=True
-            )
-            props = dict(line.split("=", 1) for line in show_res.stdout.splitlines() if "=" in line)
-            pid = props.get("MainPID", "unknown")
-            started = props.get("ActiveEnterTimestamp", "")
-            sub_st = props.get("SubState", "running")
-
-            print(box_header("BACKGROUND SERVICE ALREADY RUNNING"))
-            print(f"  • {Style.BOLD}Unit Name:{Style.RESET}    {Style.CYAN}{service_name}{Style.RESET}")
-            print(f"  • {Style.BOLD}Process ID:{Style.RESET}   {Style.GREEN}{pid}{Style.RESET}")
-            print(f"  • {Style.BOLD}Unit Status:{Style.RESET}  {Style.GREEN}{Style.BOLD}active ({sub_st}){Style.RESET}")
-            if started:
-                print(f"  • {Style.BOLD}Active Since:{Style.RESET} {Style.YELLOW}{started}{Style.RESET}")
-            print(f"\n  {Style.GRAY}To monitor, restart, inspect, or stop this unit:{Style.RESET}")
-            print(f"    ❯ {Style.WHITE}cx bg{Style.RESET}                     (Interactive Unit Cockpit)")
-            print(f"    ❯ {Style.WHITE}cx bg logs {slug}{Style.RESET}            (Tail live journal logs)")
-            print(f"    ❯ {Style.WHITE}cx bg restart {slug}{Style.RESET}         (Restart background unit)")
-            print(f"    ❯ {Style.WHITE}cx bg stop {slug}{Style.RESET}            (Stop background unit)")
-            print(box_footer())
-            return
-
-        # Prepare systemd-run command with deterministic name and automatic cleanup on exit
-        full_cmd = [
-            "systemd-run",
-            "--user",
-            f"--unit={unit_name}",
-            "--collect",
-            "--property=CollectMode=inactive-or-failed",
-            "sh", "-c", shell_cmd
-        ]
-    else:
-        full_cmd = ["nohup", "sh", "-c", shell_cmd]
-
+    unit = corex_bg.unit_name(cmd_id, action=True)
+    jobs = corex_bg.LocalJobs(STATE_FILE.parent)
+    use_systemd = corex_bg.systemd_available()
+    full_cmd = corex_bg.systemd_command(unit, ACTION_SHELL, shell_cmd)
     if dry_run:
-        print(f"{Style.YELLOW}[DRY-RUN BG]{Style.RESET} {' '.join(full_cmd)}")
-        return
+        command = shlex.join(full_cmd if use_systemd else [ACTION_SHELL, "-c", shell_cmd])
+        print(f"[DRY-RUN BG] {unit}: {command}")
+        if not use_systemd:
+            print(f"Log: {jobs.log_path(unit)}")
+        return 0
 
-    log_info(f"Detaching '{cmd_id}' into background scope ({service_name})...")
-    if has_systemd_run:
-        # Clean any stale residual failed state before starting
-        subprocess.run(["systemctl", "--user", "reset-failed", service_name], capture_output=True)
-        res = subprocess.run(full_cmd, capture_output=True, text=True)
-        if res.returncode == 0:
-            log_success(f"Command '{cmd_id}' running in background as {service_name}")
-            print(f"  {Style.GRAY}• Monitor logs:  {Style.CYAN}cx bg logs {slug}{Style.RESET} (or journalctl --user -u {service_name} -f)")
-            print(f"  {Style.GRAY}• Manage unit:   {Style.CYAN}cx bg{Style.RESET} (or cx bg stop {slug})")
-        else:
-            log_warn(f"systemd-run failed ({res.stderr.strip()}), falling back to nohup...")
-            subprocess.Popen(["nohup", "sh", "-c", shell_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setpgrp)
-            log_success(f"Command '{cmd_id}' detached via background subshell.")
+    active = jobs.status(unit) if use_systemd else None
+    if not active and use_systemd:
+        # The service manager owns the name. A concurrent start cannot create a duplicate.
+        active = corex_bg.systemd_info(unit)
+        if not active or active["state"] not in ("active", "activating", "reloading"):
+            result = subprocess.run(full_cmd, capture_output=True, text=True, timeout=20)
+            if result.returncode == 0:
+                active = None
+            else:
+                active = corex_bg.systemd_info(unit)
+                if not active or active["state"] not in ("active", "activating", "reloading"):
+                    log_error(result.stderr.strip() or f"Could not start {unit}")
+                    return result.returncode
+    elif not active:
+        active = jobs.start(unit, ACTION_SHELL, shell_cmd)
+
+    if active:
+        print(box_header(f"BACKGROUND JOB ALREADY RUNNING: {unit}"))
+        print(f" Main PID: {active['pid']} | State: {active['state']} | Active since: {active['since']}")
+        print(box_footer())
     else:
-        subprocess.Popen(full_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setpgrp)
-        log_success(f"Command '{cmd_id}' detached via background nohup.")
+        log_success(f"Started {unit} in the background.")
+    print(f" cx bg logs {unit}")
+    print(f" cx bg status {unit}")
+    print(f" cx bg restart {unit}")
+    print(f" cx bg stop {unit}")
+    return 0
+
+
+def detach_background(cmd_id: str, shell_cmd: str, dry_run: bool = False):
+    status = start_background(cmd_id, shell_cmd, dry_run)
+    if status:
+        sys.exit(status)
+
+
+def background_info(unit, jobs, use_systemd):
+    import corex_bg
+
+    info = jobs.status(unit)
+    if info is not None:
+        return info
+    return corex_bg.systemd_info(unit) if use_systemd else None
+
+
+def background_names(jobs, use_systemd):
+    import corex_bg
+
+    return sorted(set(jobs.names()) | set(corex_bg.systemd_names() if use_systemd else []))
+
+
+def render_bg_preview(unit: str):
+    import corex_bg
+
+    unit = corex_bg.unit_name(unit)
+    jobs = corex_bg.LocalJobs(STATE_FILE.parent)
+    use_systemd = corex_bg.systemd_available()
+    info = background_info(unit, jobs, use_systemd)
+    if not info:
+        log_info(f"{unit} has finished or does not exist.")
+        return 1
+    print(box_header(unit))
+    print(f" State: {info['state']}")
+    print(f" Main PID: {info['pid']}")
+    print(f" Active since: {info['since']}")
+    print(f" Memory: {_fmt_bytes(info['memory']) if info.get('memory') is not None else '—'}")
+    print(f" CPU: {background_cpu(info)}")
+    local = jobs.status(unit)
+    command = (["tail", "-n", "8", str(jobs.log_path(unit))] if local else
+               ["journalctl", "--user", "-u", unit, "-n", "8", "--no-pager"])
+    result = subprocess.run(command, capture_output=True, text=True, timeout=4)
+    if result.stdout:
+        print("\nRecent logs")
+        print(result.stdout.rstrip())
+    print(box_footer())
+    return 0
+
+
+def background_cpu(info):
+    if "cpu_display" in info:
+        return info["cpu_display"]
+    return f"{info['cpu']:.2f}s" if info.get("cpu") is not None else "—"
+
+
+def builtin_bg(extra_args: Optional[List[str]] = None, config_path: Optional[Path] = None):
+    import corex_bg
+
+    args = extra_args or []
+    action = args[0] if args else ""
+    action = {"ls": "list", "log": "logs", "-f": "logs", "info": "status",
+              "reboot": "restart", "kill": "stop", "down": "stop"}.get(action, action)
+    if action in ("help", "-h", "--help"):
+        print("Usage: cx bg [list|logs <unit> [--no-follow]|status <unit>|restart <unit>|stop <unit>]")
+        return 0
+
+    jobs = corex_bg.LocalJobs(STATE_FILE.parent)
+    use_systemd = corex_bg.systemd_available()
+    if not action or action == "list":
+        names = background_names(jobs, use_systemd)
+        if not names:
+            print("No active CoreX background jobs.")
+            return 0
+        if action == "list" or not sys.stdin.isatty():
+            print("UNIT\tSTATE\tPID\tMEMORY\tCPU\tACTIVE SINCE")
+            for unit in names:
+                info = background_info(unit, jobs, use_systemd)
+                if info:
+                    memory = _fmt_bytes(info["memory"]) if info.get("memory") is not None else "—"
+                    print(f"{unit}\t{info['state']}\t{info['pid']}\t{memory}\t{background_cpu(info)}\t{info['since']}")
+            return 0
+
+        preview = f"{self_command(config_path)} __preview_bg {{1}}"
+        selection = run_fzf(
+            names, prompt="Background jobs > ", preview_cmd=preview,
+            header="Enter: Logs | Ctrl+S: Status | Ctrl+R: Restart | Ctrl+X: Stop",
+            extra_args=["--expect=ctrl-s,ctrl-r,ctrl-x"],
+        )
+        if not selection:
+            return 0
+        key, selected = selection[:2]
+        return builtin_bg([{"": "logs", "ctrl-s": "status", "ctrl-r": "restart",
+                            "ctrl-x": "stop"}[key], selected], config_path)
+
+    if action not in ("logs", "status", "restart", "stop") or len(args) < 2:
+        log_error("Usage: cx bg [list|logs <unit>|status <unit>|restart <unit>|stop <unit>]")
+        return 2
+    try:
+        unit = corex_bg.unit_name(args[1])
+    except ValueError as exc:
+        log_error(str(exc))
+        return 2
+    if action == "status":
+        if jobs.status(unit):
+            return render_bg_preview(unit)
+        if use_systemd:
+            return subprocess.call([*corex_bg.SYSTEMCTL, "status", "--no-pager", "--", unit])
+    elif action == "logs":
+        follow = "--no-follow" not in args[2:]
+        path = jobs.log_path(unit)
+        local_job = jobs.status(unit)
+        if local_job or (path.is_file() and not (use_systemd and corex_bg.systemd_info(unit))):
+            cmd = ["tail", "-n", "30", *(["-F"] if follow else []), str(path)]
+            return subprocess.call(cmd)
+        if use_systemd:
+            cmd = ["journalctl", "--user", "-u", unit, "-n", "30", "--no-pager"]
+            if follow:
+                cmd.append("-f")
+            return subprocess.call(cmd)
+    elif jobs.control(unit, action):
+        log_success(f"{'Restarted' if action == 'restart' else 'Stopped'} {unit}")
+        return 0
+    elif use_systemd:
+        return subprocess.call([*corex_bg.SYSTEMCTL, action, "--", unit])
+    log_error(f"{unit} is not running.")
+    return 1
 
 
 def dispatch_builtin(name: str, cfg: CoreXConfig, dry_run: bool = False, extra_args: Optional[List[str]] = None):
@@ -9419,18 +9447,26 @@ def dispatch_builtin(name: str, cfg: CoreXConfig, dry_run: bool = False, extra_a
 
     if name in ("doctor", "test-all", "health-check"):
         auto_install = ("-y" in args or "--yes" in args)
-        builtin_doctor(cfg, dry_run=dry_run, auto_install=auto_install)
-        return
-
-    if name == "builder":
-        builtin_builder(cfg, extra_args=args)
-        return
+        return builtin_doctor(cfg, dry_run=dry_run, auto_install=auto_install)
 
     if dry_run:
         print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx __builtin {name} {' '.join(args)}".strip())
         return
 
-    if name in ("ask", "ai", "ai-copilot", "copilot"):
+    if IS_MACOS and name in mac_platform_builtins():
+        try:
+            return dispatch_mac_builtin(name, args, cfg)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log_error(str(exc))
+            return 1
+
+    if name == "bg":
+        return builtin_bg(args, cfg.source_path)
+    elif name == "custom":
+        return builtin_custom(cfg, args)
+    elif name == "builder":
+        builtin_builder(cfg, extra_args=args)
+    elif name in ("ask", "ai", "ai-copilot", "copilot"):
         q = " ".join(args) if args else None
         builtin_ai_ask(q, cfg)
     elif name in ("models", "model", "ai-models"):
@@ -9529,13 +9565,11 @@ def dispatch_builtin(name: str, cfg: CoreXConfig, dry_run: bool = False, extra_a
         q = args[0] if args else ""
         builtin_find(cfg, query=q, extra_args=args[1:] if len(args) > 1 else [])
     elif name == "export":
-        full_export = "--full" in args
-        target_args = [a for a in args if a != "--full"]
-        target = target_args[0] if target_args else None
-        builtin_export(cfg, target_path=target, full=full_export)
+        targets = [arg for arg in args if arg != "--full"]
+        builtin_export(cfg, target_path=targets[0] if targets else None, full="--full" in args)
     elif name == "import":
         src = args[0] if args else None
-        builtin_import(cfg, source_path=src)
+        return builtin_import(cfg, source_path=src)
     elif name in ("install-desktop", "desktop"):
         builtin_install_desktop()
     elif name in ("integrations", "wm", "hyprland", "sway", "i3"):
@@ -9596,17 +9630,13 @@ def dispatch_builtin(name: str, cfg: CoreXConfig, dry_run: bool = False, extra_a
         subprocess.run("echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor", shell=True)
         log_success("Game Mode Activated: CPU governor set to performance.")
     elif name in ("wifi", "wlan", "wifi-manager", "wifi-scan"):
-        builtin_wifi(extra_args=args)
+        return builtin_wifi(extra_args=args)
     elif name in ("proc", "process", "procs", "ps-inspect"):
         builtin_proc(extra_args=args)
     elif name in ("media-info", "mediainfo", "media", "ffprobe-info"):
         tgt = args[0] if args and not args[0].startswith("-") else None
         ext = args[1:] if tgt and len(args) > 1 else args
         builtin_media_info(target_file=tgt, extra_args=ext)
-    elif name in ("bg", "background", "units", "daemons"):
-        builtin_bg(extra_args=args)
-    elif name in ("custom", "custom-commands", "list-custom"):
-        builtin_custom(cfg, extra_args=args)
     else:
         log_warn(f"Built-in {name} not implemented.")
 
@@ -9637,6 +9667,7 @@ def generate_fish_completions(cfg: CoreXConfig) -> str:
     for cid, spec in cfg.commands.items():
         desc_escaped = spec.description.replace("'", "\\'")
         lines.append(f"complete -c cx -n '__fish_use_subcommand' -a '{cid}' -d '{desc_escaped}'")
+    lines.append("complete -c cx -n '__fish_use_subcommand' -a install-desktop -d 'Install desktop launcher'")
     lines.append("complete -c corex -w cx")
     return "\n".join(lines)
 
@@ -9645,12 +9676,12 @@ def generate_bash_completions(cfg: CoreXConfig) -> str:
     cmds = " ".join(cfg.commands.keys())
     return f"""# Bash completions for CoreX (cx)
 _cx_completions() {{
-    local cur prev words cword
-    _init_completion || return
+    local cur
+    cur=${{COMP_WORDS[COMP_CWORD]}}
 
-    local commands="{cmds} theme pin unpin pinned --pinned --dry-run --bg --help --version --list --yes"
+    local commands="{cmds} theme pin unpin pinned install-desktop --pinned --dry-run --bg --help --version --list --yes"
 
-    if [[ $cword -eq 1 ]]; then
+    if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
     fi
 }}
@@ -9673,6 +9704,7 @@ def generate_zsh_completions(cfg: CoreXConfig) -> str:
     lines.append("        'pin:Pin an action to favorites'")
     lines.append("        'unpin:Unpin an action from favorites'")
     lines.append("        'pinned:List pinned favorites'")
+    lines.append("        'install-desktop:Install desktop launcher'")
     lines.extend([
         "    )",
         "    _arguments -C \\",
@@ -9757,6 +9789,8 @@ def parse_cli_args(argv: List[str]) -> Tuple[ParsedArgs, List[str]]:
                 parsed.command = arg
             else:
                 parsed.args.append(arg)
+        elif parsed.command:
+            parsed.args.append(arg)
         else:
             unknown.append(arg)
         i += 1
@@ -9781,12 +9815,15 @@ def main():
         print(f"CoreX (cx) v{VERSION} - 150+ Action Workstation Engine")
         sys.exit(0)
 
+    if os.access(SOURCE_DIR / "cx", os.X_OK):
+        os.environ["PATH"] = f"{SOURCE_DIR}{os.pathsep}{os.environ.get('PATH', '')}"
     cfg = load_config(parsed.config, ignore_cache=parsed.no_cache)
 
     if parsed.list:
         for cid, spec in sorted(cfg.commands.items()):
             tag = CATEGORY_TAGS.get(spec.category, "@misc")
-            print(f"{cid}\t{tag}\t{spec.category}\t{spec.description}")
+            note = f" [unavailable on macOS: {spec.unavailable}]" if spec.unavailable else ""
+            print(f"{cid}\t{tag}\t{spec.category}\t{spec.description}{note}")
         sys.exit(0)
 
     if parsed.command == "kiro":
@@ -9812,8 +9849,17 @@ def main():
         else:
             b_name = ""
             b_args = []
-        dispatch_builtin(b_name, cfg, dry_run=parsed.dry_run, extra_args=b_args)
-        sys.exit(0)
+        sys.exit(dispatch_builtin(b_name, cfg, dry_run=parsed.dry_run, extra_args=b_args) or 0)
+
+    action_id = COMMAND_ALIASES.get(parsed.command, parsed.command)
+    disabled_id = parsed.command if parsed.command in cfg.disabled_actions else action_id
+    if disabled_id in cfg.disabled_actions:
+        log_error(f"Action '{disabled_id}' is disabled in your configuration.")
+        sys.exit(1)
+    if parsed.bg and action_id in cfg.commands:
+        execute_command(parsed.command, cfg, dry_run=parsed.dry_run, bg_run=True,
+                        extra_args=parsed.args + unknown + (["-y"] if parsed.yes else []))
+        return
 
     # Direct built-in shortcuts for now-playing / song / np
     if parsed.command in ("now-playing", "song", "np"):
@@ -9837,7 +9883,9 @@ def main():
         if parsed.dry_run:
             print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx sys-update {' '.join(b_args)}".strip())
         else:
-            builtin_sys_update(cfg, extra_args=b_args)
+            if parsed.yes:
+                b_args.append("-y")
+            sys.exit(builtin_sys_update(cfg, extra_args=b_args) or 0)
         sys.exit(0)
 
     # Direct built-in shortcuts for fun workstation utilities
@@ -9845,7 +9893,7 @@ def main():
         if parsed.dry_run:
             print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx fetch")
         else:
-            builtin_fetch()
+            builtin_fetch(extra_args=parsed.args + unknown)
         sys.exit(0)
 
     if parsed.command in ("type-test", "typing", "type"):
@@ -9932,7 +9980,7 @@ def main():
         if parsed.dry_run:
             print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx wifi")
         else:
-            builtin_wifi(extra_args=(parsed.args or []) + unknown)
+            sys.exit(builtin_wifi(extra_args=(parsed.args or []) + unknown) or 0)
         sys.exit(0)
 
     if parsed.command in ("proc", "process", "procs", "ps-inspect"):
@@ -9952,21 +10000,8 @@ def main():
             builtin_media_info(target_file=tgt, extra_args=ext)
         sys.exit(0)
 
-    # Direct built-in shortcuts for Background manager
-    if parsed.command in ("bg", "background", "units", "daemons"):
-        if parsed.dry_run:
-            print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx bg")
-        else:
-            builtin_bg(extra_args=(parsed.args or []) + unknown)
-        sys.exit(0)
-
-    # Direct built-in shortcuts for Custom commands / overrides
-    if parsed.command in ("custom", "custom-commands", "list-custom"):
-        if parsed.dry_run:
-            print(f"{Style.YELLOW}[DRY-RUN]{Style.RESET} Built-in action: cx custom")
-        else:
-            builtin_custom(cfg, extra_args=(parsed.args or []) + unknown)
-        sys.exit(0)
+    if parsed.command == "__preview_bg":
+        sys.exit(render_bg_preview(parsed.args[0]) if parsed.args else 2)
 
     # Internal preview callback for Wi-Fi manager
     if parsed.command == "__preview_wifi":
@@ -9979,12 +10014,6 @@ def main():
     if parsed.command == "__preview_proc":
         pid_target = (parsed.args[0] if parsed.args else "") or (unknown[0] if unknown else "")
         render_proc_preview(pid_target)
-        sys.exit(0)
-
-    # Internal preview callback for Background units
-    if parsed.command == "__preview_bg":
-        target = (parsed.args[0] if parsed.args else "") or (unknown[0] if unknown else "")
-        render_bg_preview(target)
         sys.exit(0)
 
     # Internal helper for Process signal handling
@@ -10080,17 +10109,11 @@ def main():
 
     # Profile Export & Import
     if parsed.command == "export":
-        args = (parsed.args or []) + unknown
-        full_export = "--full" in args
-        target_args = [a for a in args if a != "--full"]
-        target = target_args[0] if target_args else ""
-        builtin_export(cfg, target_path=target, full=full_export)
-        sys.exit(0)
+        sys.exit(dispatch_builtin("export", cfg, dry_run=parsed.dry_run, extra_args=parsed.args + unknown) or 0)
 
     if parsed.command == "import":
         src = (parsed.args[0] if parsed.args else "") or (unknown[0] if unknown else "")
-        builtin_import(cfg, source_path=src)
-        sys.exit(0)
+        sys.exit(dispatch_builtin("import", cfg, dry_run=parsed.dry_run, extra_args=[src] if src else []) or 0)
 
     # Desktop Entry & Window Manager Integrations
     if parsed.command in ("install-desktop", "desktop-install"):
@@ -10106,12 +10129,18 @@ def main():
         builtin_upgrade(dry_run=parsed.dry_run)
         sys.exit(0)
 
-    # Internal helper: get raw command string for Ctrl+Y clipboard
-    if parsed.command == "__get_cmd":
+    if parsed.command == "__copy":
+        sys.exit(0 if parsed.args and copy_to_clipboard(parsed.args[0]) else 1)
+
+    # Internal helper: get or copy the command selected in the launcher
+    if parsed.command in ("__get_cmd", "__copy_cmd"):
         target = (parsed.args[0] if parsed.args else "") or (unknown[0] if unknown else "")
         spec = cfg.commands.get(target)
-        if spec:
-            print(spec.command, end="")
+        if not spec or spec.unavailable:
+            sys.exit(1)
+        if parsed.command == "__copy_cmd":
+            sys.exit(0 if copy_to_clipboard(spec.command) else 1)
+        print(spec.command, end="")
         sys.exit(0)
 
     # Internal helper: edit and run for Ctrl+E hotkey
@@ -10119,7 +10148,7 @@ def main():
         import tempfile
         target = (parsed.args[0] if parsed.args else "") or (unknown[0] if unknown else "")
         spec = cfg.commands.get(target)
-        if spec:
+        if spec and not spec.unavailable:
             ed = get_default_editor(cfg)
             with tempfile.NamedTemporaryFile("w+", suffix=".sh", delete=False) as tf:
                 tf.write(f"#!/usr/bin/env bash\n# Editing action: {spec.id}\n{spec.command}\n")
@@ -10130,7 +10159,7 @@ def main():
                 exec_lines = [l for l in mod_cmd if l.strip() and not l.startswith("#")]
                 if exec_lines:
                     log_info(f"Executing edited script for {spec.id}...")
-                    subprocess.run("\n".join(exec_lines), shell=True)
+                    subprocess.run("\n".join(exec_lines), shell=True, executable=ACTION_SHELL)
             finally:
                 Path(tmp_path).unlink(missing_ok=True)
         sys.exit(0)
@@ -10155,23 +10184,23 @@ USAGE:
   cx kiro <file.kr> [args...]      Run a script using the embedded Kiro interpreter
   cx find <query>                 Fast CLI cheatsheet search across all actions
   cx stats                        View execution telemetry & usage analytics dashboard
-  cx bg [list|logs|stop...]       Inspect & manage background systemd services and daemons
-  cx custom                       List user-defined actions and configuration overrides
   cx theme [name]                 Switch color theme or open interactive Theme Studio
   cx pin <command>                Pin an action to favorites (starred at top of TUI)
   cx unpin <command>              Remove an action from favorites
   cx pinned                       List all currently pinned favorite actions
-  cx export [file.json] [--full]  Export configuration overrides, pinned favorites & notes
+  cx export [file.json] [--full]  Export personal overrides or a full catalog
+  cx custom [--list]              Inspect custom actions, overrides and disabled actions
+  cx bg [list|logs|status|restart|stop]  Manage background jobs
   cx import <file.json>           Import and restore configuration from profile JSON
-  cx install-desktop              Install XDG desktop entry for Rofi, Wofi, KDE, GNOME
-  cx integrations                 View Hyprland, Sway, and i3 floating window rules
+  cx install-desktop              Install a desktop launcher for the current system
+  cx integrations                 Show desktop and window manager integration
   cx upgrade                      Synchronize CoreX from git repository and verify doctor
   cx new [name]                   Launch In-App Command Builder wizard
   cx builder                      Open Command Builder & Action Studio menu
   cx edit <command>               Edit an existing action
   cx delete <command>             Delete an action from configuration
   cx --dry-run <command> [args]   Preview command safely
-  cx --bg <command> [args...]     Detach command into background systemd user scope
+  cx --bg <command> [args...]     Run a command in the background
   cx --no-cache                   Bypass binary configuration cache and reload from disk
   cx --list                       Print all {len(cfg.commands)} registered commands and category tags
 
@@ -10208,7 +10237,7 @@ CATEGORIES & FILTER TAGS:
 FLAGS:
   --pinned                        List all pinned favorite actions
   --dry-run                       Preview command execution without running
-  --bg                            Detach command in background (systemd-run / nohup)
+  --bg                            Detach command in background
   -y, --yes                       Bypass confirmation prompts
   --list                          List all commands for scripting / completion
   --config <path>                 Custom TOML config file
@@ -10230,4 +10259,8 @@ FLAGS:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        log_error(str(exc))
+        sys.exit(1)
