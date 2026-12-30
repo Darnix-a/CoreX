@@ -9,10 +9,10 @@ An fzf-powered command launcher and terminal toolkit for Linux and macOS.
 Requires Python 3.11+, Git, Bash and a recent version of fzf.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Darnix-a/CoreX/main/bootstrap.sh | sh
+curl -fsSL https://cx.drnx.dev/install.sh | sh
 ```
 
-The same installer is available at `https://cx.drnx.dev/install.sh`.
+The installer uses the repository’s [bootstrap script](bootstrap.sh).
 
 On macOS, install the dependencies first with `brew install git python fzf`. To install from a checkout instead, clone the repo and run `./install.sh`.
 

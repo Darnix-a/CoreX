@@ -21,7 +21,7 @@ brew install python fzf
 On Linux, use your distro's package manager. Then, on either OS, install from the repository with:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Darnix-a/CoreX/main/bootstrap.sh | sh
+curl -fsSL https://cx.drnx.dev/install.sh | sh
 ```
 
 Or clone the repository yourself:
