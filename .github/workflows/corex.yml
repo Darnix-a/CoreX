@@ -32,6 +32,26 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           brew list fzf >/dev/null 2>&1 || brew install fzf
+      - name: Check out Kiro 0.1.1
+        uses: actions/checkout@v6
+        with:
+          repository: Darnix-a/kiro
+          ref: e7cd585e2cf274848e1278e2610f4cf875ab72f5
+          path: .kiro-ci
+          persist-credentials: false
+      - name: Build Kiro embedding library
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/kiro-target"
+          cargo +stable build --manifest-path .kiro-ci/Cargo.toml --release --locked --lib
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            library="$CARGO_TARGET_DIR/release/libkiro.dylib"
+          else
+            library="$CARGO_TARGET_DIR/release/libkiro.so"
+          fi
+          test -f "$library"
+          echo "CX_KIRO_LIBRARY=$library" >> "$GITHUB_ENV"
       - name: Verify CLI, installer and platform implementations
         run: |
           python3 -m py_compile corex corexlib/*.py
