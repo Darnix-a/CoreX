@@ -18,7 +18,13 @@ On macOS, install the dependencies through Homebrew:
 brew install python fzf
 ```
 
-On Linux, use your distro's package manager. Then, on either OS:
+On Linux, use your distro's package manager. Then, on either OS, install from the repository with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Darnix-a/CoreX/main/bootstrap.sh | sh
+```
+
+Or clone the repository yourself:
 
 ```sh
 git clone https://github.com/Darnix-a/CoreX.git
@@ -146,6 +152,7 @@ See [docs/architecture.md](docs/architecture.md) for the module layout. To run t
 ```sh
 python3 -m py_compile corex corexlib/*.py
 bash -n install.sh uninstall.sh
+sh -n bootstrap.sh
 python3 -m unittest discover -s tests -v
 ```
 
