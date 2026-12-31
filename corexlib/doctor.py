@@ -15,7 +15,7 @@ from .platform_utils import detect_package_manager, get_install_hint, get_packag
 from .style import Style, box_footer, box_header, log_error, log_info, log_success, log_warn
 
 def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool = False):
-    print(box_header("COREX SYSTEM DOCTOR & DEPENDENCY AUDITOR"))
+    print(box_header("System check"))
     log_info("Auditing command syntax and checking declared dependencies...")
 
     total_commands = len(cfg.commands)
@@ -83,7 +83,7 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
 
     supported_count = total_commands - len(unavailable)
     pct = (ready_count / supported_count * 100) if supported_count else 0
-    print(f" {Style.BOLD}Total Actions In Matrix:{Style.RESET}   {total_commands}")
+    print(f" {Style.BOLD}Catalog size:{Style.RESET}   {total_commands}")
     print(f" {Style.BOLD}Pass syntax and dependency checks:{Style.RESET} {Style.GREEN}{ready_count}{Style.RESET} / {supported_count} ({pct:.1f}%)")
     if unavailable:
         print(f" {Style.BOLD}Unavailable on macOS ({len(unavailable)}):{Style.RESET} {', '.join(sorted(unavailable))}")
@@ -93,7 +93,7 @@ def builtin_doctor(cfg: CoreXConfig, dry_run: bool = False, auto_install: bool =
         for cid, err in syntax_errs:
             print(f"   • {Style.RED}{cid}{Style.RESET}: {err}")
     else:
-        print(f" {Style.BOLD}Shell Command Syntax:{Style.RESET}     {Style.GREEN}✔ 100% Clean & Valid{Style.RESET}")
+        print(f" {Style.BOLD}Shell Command Syntax:{Style.RESET}     {Style.GREEN}100% Clean & Valid{Style.RESET}")
 
     print(box_footer())
 

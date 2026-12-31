@@ -318,24 +318,17 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         subprocess.run(ps_cmd.split())
         return
     preview_cmd = f"{self_exe} __preview_proc {{1}}"
-    fzf_cmd = [
-        "fzf",
+    from .fzf import menu_args, preview_layout
+    fzf_cmd = menu_args("Processes") + [
         "--header-lines=1",
         f"--with-shell={ACTION_SHELL} -c",
-        "--prompt=  ◈ Process Forensics ❯ ",
-        "--header= [Enter] Actions Menu  │  [^K] Kill  │  [^T] Term  │  [^P] Freeze  │  [^R] Resume ",
-        "--header-label= PROCESS INSPECTOR ",
-        "--header-label-pos=3",
-        "--border=rounded",
-        "--border-label= CoreX Process Cockpit ",
-        "--border-label-pos=3",
+        "--footer=Enter  Actions    ^K Kill   ^T Term   ^P Freeze   ^R Resume",
         "--preview", preview_cmd,
-        "--preview-window=right:48%:border-rounded:wrap",
+        f"--preview-window={preview_layout(46)}",
         f"--bind=ctrl-k:execute-silent({self_exe} __proc_signal kill {{1}})+reload({ps_cmd})",
         f"--bind=ctrl-t:execute-silent({self_exe} __proc_signal term {{1}})+reload({ps_cmd})",
         f"--bind=ctrl-p:execute-silent({self_exe} __proc_signal freeze {{1}})+reload({ps_cmd})",
         f"--bind=ctrl-r:execute-silent({self_exe} __proc_signal resume {{1}})+reload({ps_cmd})",
-        "--height=90%",
     ]
     try:
         ps_proc = subprocess.Popen(ps_cmd.split(), stdout=subprocess.PIPE, text=True)
@@ -347,14 +340,11 @@ def builtin_proc(extra_args: Optional[List[str]] = None):
         if not selected_pid.isdigit() or int(selected_pid) < 2:
             return
 
-        print(f"\n {Style.BOLD}Process Selected: PID {Style.CYAN}{selected_pid}{Style.RESET}")
-        print(f"  [1] View Full Deep Forensic Card")
-        print(f"  [2] Terminate Gracefully (SIGTERM - 15)")
-        print(f"  [3] Force Kill (SIGKILL - 9)")
-        print(f"  [4] Pause / Freeze Execution (SIGSTOP)")
-        print(f"  [5] Resume Frozen Execution (SIGCONT)")
-        print(f"  [6] Change Priority (Renice)")
-        print(f"  [Q] Exit")
+        from .style import choices, heading
+        print("\n" + heading("Process", f"PID {selected_pid}"))
+        choices(["Inspect", "Terminate (SIGTERM)", "Force quit (SIGKILL)", "Pause (SIGSTOP)",
+                 "Resume (SIGCONT)", "Change priority"])
+        print("  Q   Back")
         ans = input(" Select action [1-6, Q]: ").strip().lower()
         if ans == "1":
             render_proc_preview(selected_pid)

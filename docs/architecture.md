@@ -9,7 +9,7 @@ The repository has one entry point and one shared action catalog. OS-specific ac
 | `settings`, `catalog` | Runtime paths, version, action aliases and categories |
 | `config`, `state` | TOML loading, cache, personal state and favorite actions |
 | `cli`, `runner`, `dispatch` | Parse arguments, validate and dispatch actions |
-| `launcher`, `fzf`, `style`, `appearance` | Interactive picker, preview and theme |
+| `launcher`, `workspace`, `fzf`, `style`, `appearance` | Interactive picker, preview and theme |
 | `builder`, `profiles`, `discovery` | Edit actions, sync profiles, search and statistics |
 | `platform_utils`, `mac_actions`, `macos_native` | Shared host helpers and macOS-specific implementations |
 | `background`, `job_backend` | Job interface, systemd and detached workers |

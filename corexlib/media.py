@@ -578,14 +578,8 @@ def builtin_media_info(target_file: Optional[str] = None, extra_args: Optional[L
             log_warn("No video, audio, or image files found in current directory or user media folders.")
             return
 
-        fzf_cmd = [
-            "fzf",
-            "--prompt=  ◈ Select Media File ❯ ",
-            "--border=rounded",
-            "--border-label= CoreX Media Forensics ",
-            "--border-label-pos=3",
-            "--height=70%",
-        ]
+        from .fzf import menu_args
+        fzf_cmd = menu_args("Media files")
         try:
             fproc = subprocess.Popen(fzf_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             f_out, _ = fproc.communicate(input="\n".join(files_res))

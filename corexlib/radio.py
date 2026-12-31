@@ -621,29 +621,26 @@ def _play_radio_stream(st: Dict[str, Any]):
 
         def redraw_tuner(elapsed_sec: int):
             sys.stdout.write("\033[2J\033[H")  # Clear screen and move cursor to top-left
-            status_str = f"{Style.YELLOW}⏸ PAUSED{Style.RESET}" if is_paused else f"{Style.GREEN}● PLAYING{Style.RESET}"
+            status_str = f"{Style.YELLOW}Paused{Style.RESET}" if is_paused else f"{Style.GREEN}Playing{Style.RESET}"
             mins, secs = divmod(elapsed_sec, 60)
             dur_str = f"{mins:02d}:{secs:02d}"
             vol_str = f"{Style.RED}MUTED{Style.RESET}" if is_mute else f"{int(vol)}%"
 
-            print(box_header(f"LIVE RADIO TUNER: {st['name']}", color=Style.CYAN))
-            print(f"  • {Style.BOLD}Category:{Style.RESET}     {st.get('category', 'Radio'):<20} {Style.BOLD}Genre:{Style.RESET} {st.get('genre', 'Music')}")
-            print(f"  • {Style.BOLD}Playback:{Style.RESET}     {status_str} ({dur_str})      {Style.BOLD}Volume:{Style.RESET} {vol_str}")
-            print(f"{Style.DARK_GRAY}{'─' * 64}{Style.RESET}")
-            print(f"  {Style.BOLD}🎵 CURRENTLY STREAMING SONG:{Style.RESET}")
+            print(box_header(st["name"]))
+            print(f"  {st.get('category', 'Radio')}   {st.get('genre', 'Music')}\n")
+            print(f"  {status_str}   {dur_str}    Volume {vol_str}\n")
             if track_title and track_title != "Buffering stream...":
                 print(f"     {Style.GREEN}{Style.BOLD}{track_title}{Style.RESET}")
             else:
-                print(f"     {Style.GRAY}Demuxing stream & awaiting track metadata...{Style.RESET}")
-            print(f"{Style.DARK_GRAY}{'─' * 64}{Style.RESET}")
-            print(f"  {Style.BOLD}HOTKEYS:{Style.RESET}")
+                print(f"     {Style.GRAY}Waiting for track information…{Style.RESET}")
+            print()
             print(f"  [q] Stop & Exit   [Space] Pause   [c] Copy Song   [-/+] Volume   [m] Mute")
             if flash_msg and (time.time() - flash_time < 3.5):
-                print(f"{Style.DARK_GRAY}{'─' * 64}{Style.RESET}")
+                print()
                 print(f"  {flash_msg}")
             if recent_tracks:
-                print(f"{Style.DARK_GRAY}{'─' * 64}{Style.RESET}")
-                print(f"  {Style.BOLD}Track History (This Session):{Style.RESET}")
+                print()
+                print(f"  {Style.BOLD}Recent tracks{Style.RESET}")
                 for t_time, t_name in recent_tracks[-5:]:
                     print(f"   {Style.DARK_GRAY}• [{t_time}]{Style.RESET} {t_name}")
             print(box_footer(color=Style.CYAN))

@@ -852,20 +852,13 @@ def builtin_wifi(extra_args: Optional[List[str]] = None):
 
     fzf_input = "\n".join(fzf_lines)
     preview_cmd = f"{self_exe} __preview_wifi {{2}} {{7}}"
-    fzf_cmd = [
-        "fzf",
+    from .fzf import menu_args, preview_layout
+    fzf_cmd = menu_args("Wi-Fi") + [
         "--delimiter=\t",
         "--with-nth=1,2,3,4,5,6",
-        "--prompt=  ◈ Select Wi-Fi Network ❯ ",
-        "--header= [Enter] Connect / Options  │  [ESC] Quit ",
-        "--header-label= WI-FI NETWORKS ",
-        "--header-label-pos=3",
-        "--border=rounded",
-        "--border-label= CoreX Wi-Fi Studio ",
-        "--border-label-pos=3",
+        "--footer=Enter  Connect or inspect    Esc  Back",
         "--preview", preview_cmd,
-        "--preview-window=right:45%:border-rounded:wrap",
-        "--height=85%",
+        f"--preview-window={preview_layout(46)}",
     ]
     try:
         proc = subprocess.Popen(fzf_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

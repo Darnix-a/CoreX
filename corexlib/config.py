@@ -85,7 +85,7 @@ class CoreXConfig:
         self.notes_dir: Path = NOTES_DIR
         self.todo_file: Path = TODO_FILE
         self.color: bool = True
-        self.theme: str = "catppuccin-mocha"
+        self.theme: str = "ember"
         self.comfyui_path: Path = Path.home() / "ComfyUI"
         self.comfyui_venv: str = "venv"
         self.comfyui_port: int = 8188
@@ -161,8 +161,7 @@ def load_config(custom_path: Optional[Path] = None, ignore_cache: bool = False) 
             with CONFIG_CACHE_FILE.open("rb") as handle:
                 key, cached_cfg = pickle.load(handle)
             if key == cache_key:
-                if cached_cfg.color:
-                    apply_theme(cached_cfg.theme)
+                apply_theme(cached_cfg.theme, cached_cfg.color)
                 return cached_cfg
         except Exception:
             pass
@@ -185,9 +184,8 @@ def load_config(custom_path: Optional[Path] = None, ignore_cache: bool = False) 
         cfg.notes_dir = Path(os.path.expanduser(gen.get("notes_dir", str(NOTES_DIR))))
         cfg.todo_file = Path(os.path.expanduser(gen.get("todo_file", str(TODO_FILE))))
         cfg.color = gen.get("color", True)
-        cfg.theme = str(gen.get("theme", "catppuccin-mocha")).strip()
-        if cfg.color:
-            apply_theme(cfg.theme)
+        cfg.theme = str(gen.get("theme", "ember")).strip()
+        apply_theme(cfg.theme, cfg.color)
 
         ai = data.get("ai", {})
         cfg.comfyui_path = Path(os.path.expanduser(ai.get("comfyui_path", "~/ComfyUI")))

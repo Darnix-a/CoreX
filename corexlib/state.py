@@ -12,8 +12,6 @@ from .style import log_warn
 # USER STATE & FAVORITES MANAGEMENT
 # ---------------------------------------------------------------------------
 def load_user_state() -> Dict[str, Any]:
-    if not STATE_FILE.exists():
-        return {"pinned": [], "frequency": {}, "last_used": {}}
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)

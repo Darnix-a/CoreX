@@ -57,7 +57,7 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 cx = home / ".local/bin/cx"
                 self.assertTrue(cx.is_symlink())
-                self.assertIn(b"v4.0.0", subprocess.check_output([str(cx), "--version"], env=env))
+                self.assertIn(b"v4.1.0", subprocess.check_output([str(cx), "--version"], env=env))
                 config = home / ".config/corex/config.toml"
                 if iteration == 0:
                     with config.open("a") as out:

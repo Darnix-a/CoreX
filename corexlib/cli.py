@@ -96,6 +96,8 @@ def main():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
     parsed, unknown = parse_cli_args(sys.argv[1:])
+    if parsed.no_color:
+        os.environ["NO_COLOR"] = "1"
 
     if parsed.help and parsed.command:
         parsed.args.append("--help")
@@ -410,13 +412,13 @@ def main():
         if not pinned_list:
             print(f"{Style.GRAY}No actions currently pinned to favorites. Use 'cx pin <action>' or press [Tab] in menu.{Style.RESET}")
         else:
-            print(f"{Style.BOLD}{Style.YELLOW}★ PINNED FAVORITES ({len(pinned_list)}){Style.RESET}")
+            print(f"{Style.BOLD}{Style.YELLOW}Favorites ({len(pinned_list)}){Style.RESET}")
             for pid in pinned_list:
                 spec = cfg.commands.get(pid)
                 desc = spec.description if spec else "Custom action"
                 tag = CATEGORY_TAGS.get(spec.category, "@misc") if spec else "@custom"
                 t_color = get_tag_color(tag)
-                print(f"  {Style.YELLOW}★{Style.RESET} {Style.BOLD}{pid:<18}{Style.RESET} {t_color}{tag:<8}{Style.RESET} {Style.GRAY}{desc}{Style.RESET}")
+                print(f"  {Style.BOLD}{pid:<18}{Style.RESET} {t_color}{tag:<8}{Style.RESET} {Style.GRAY}{desc}{Style.RESET}")
         sys.exit(0)
 
     # Workstation Telemetry & Stats
@@ -509,17 +511,20 @@ def main():
 
     if parsed.help:
         print_banner(parsed.dry_run, parsed.bg)
-        print(f"""
-USAGE:
-  cx                              Launch interactive CoreX menu
-  cx <command> [args...]          Execute command directly with zero latency
+        from .style import print_reference
+        print_reference(f"""
+Start
+  cx                              Browse commands
+  cx <command> [args...]          Run a command
   cx kiro <file.kr> [args...]      Run a script using the embedded Kiro interpreter
-  cx find <query>                 Fast CLI cheatsheet search across all actions
-  cx stats                        View execution telemetry & usage analytics dashboard
-  cx theme [name]                 Switch color theme or open interactive Theme Studio
+  cx find <query>                 Search actions, aliases and shell commands
+  cx stats                        Show usage and recent commands
+  cx theme [name]                 Choose a theme
   cx pin <command>                Pin an action to favorites (starred at top of TUI)
   cx unpin <command>              Remove an action from favorites
   cx pinned                       List all currently pinned favorite actions
+
+Configuration
   cx export [file.json] [--full]  Export personal overrides or a full catalog
   cx custom [--list]              Inspect custom actions, overrides and disabled actions
   cx bg [list|logs|status|restart|stop]  Manage background jobs
@@ -527,6 +532,8 @@ USAGE:
   cx install-desktop              Install a desktop launcher for the current system
   cx integrations                 Show desktop and window manager integration
   cx upgrade                      Synchronize CoreX from git repository and verify doctor
+
+Actions
   cx new [name]                   Launch In-App Command Builder wizard
   cx builder                      Open Command Builder & Action Studio menu
   cx edit <command>               Edit an existing action
@@ -536,41 +543,35 @@ USAGE:
   cx --no-cache                   Bypass binary configuration cache and reload from disk
   cx --list                       Print all {len(cfg.commands)} registered commands and category tags
 
-TUI HOTKEYS:
-  • ENTER:   Execute action immediately
-  • TAB:     Toggle Favorite / Pin on highlighted action live
-  • CTRL-N:  Open In-App Command Builder (Create & register new action)
-  • CTRL-R:  Reload command catalog in-place
-  • CTRL-D:  Preview with --dry-run without leaving TUI
-  • CTRL-Y:  Copy underlying shell command to clipboard
-  • CTRL-E:  Open command in $EDITOR before running
-  • ?:       Close / Toggle Action Details preview pane
+Keyboard
+  ← →                             Browse favorites, recent commands and categories
+  ↑ ↓                             Select a result
+  Enter                           Run selection
+  Tab                             Pin or unpin
+  ?                               Toggle inspector
+  Ctrl-V                          Open full preview, including configured live output
+  Ctrl-U                          Clear search
+  Ctrl-N                          Open command builder
+  Ctrl-R                          Reload catalog
+  Ctrl-D                          Dry run
+  Ctrl-Y                          Copy shell command
+  Ctrl-E                          Edit and run
+  Ctrl-G                          Show keys
+  Esc                             Back or quit
 
-THEMES:
-  • catppuccin-mocha (default), tokyonight, nord, gruvbox, dracula, rose-pine
+Filters
+  @pinned                         Favorites
+  {"  ".join(sorted(set(CATEGORY_TAGS.values())))}
 
-CATEGORIES & FILTER TAGS:
-  • @pinned   Pinned favorite actions                      (Tab to toggle)
-  • @kernel   Kernel Tracing, Interrupts & eBPF            (11 actions)
-  • @vulkan   Vulkan, 3D & Graphics Telemetry              (11 actions)
-  • @mem      Memory, HugePages & Storage Forensics        (11 actions)
-  • @netflow  Network Traffic Analysis & Socket Forensics  (11 actions)
-  • @dsp      Audio Synthesis, Signal Routing & Metrology  (10 actions)
-  • @docker   Container, Pod & Service Micro-Orchestration (10 actions)
-  • @code     Local Development & Code Diagnostics         (14 actions)
-  • @ai       AI, CUDA & Deep Learning                     (12 actions)
-  • @audio    Media, Audio & PipeWire Power-Tools          (13 actions)
-  • @gpu      Gaming, Hardware & Display Orchestration     (8 actions)
-  • @sys      System Architecture & BTRFS Snapshotting     (9 actions)
-  • @net      Network, VPN & Remote Infrastructure         (9 actions)
-  • @dev      Git, Dev & Code Utilities                    (10 actions)
-  • @daily    Daily Driver Quality-of-Life & Crypto/Files  (15 actions)
+Themes
+  ember (default), catppuccin-mocha, tokyonight, nord, gruvbox, dracula, rose-pine
 
-FLAGS:
+Options
   --pinned                        List all pinned favorite actions
   --dry-run                       Preview command execution without running
   --bg                            Detach command in background
   -y, --yes                       Bypass confirmation prompts
+  --no-color                      Disable color
   --list                          List all commands for scripting / completion
   --config <path>                 Custom TOML config file
   -h, --help                      Show help

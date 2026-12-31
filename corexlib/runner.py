@@ -44,7 +44,7 @@ def execute_command(
 
         log_error(f"Unknown action '{cmd_id}'.")
         if all_matches:
-            print(f"\n {Style.BOLD}{Style.YELLOW}💡 Did you mean one of these?{Style.RESET}")
+            print(f"\n {Style.BOLD}{Style.YELLOW}Similar commands{Style.RESET}")
             for m in all_matches:
                 resolved = COMMAND_ALIASES.get(m, m)
                 mspec = cfg.commands.get(resolved)
@@ -52,7 +52,7 @@ def execute_command(
                 tag = CATEGORY_TAGS.get(mspec.category, "@misc") if mspec else "@custom"
                 t_col = get_tag_color(tag)
                 alias_note = f" {Style.DIM}(alias for {resolved}){Style.RESET}" if m != resolved else ""
-                print(f"    • {Style.BOLD}{Style.CYAN}cx {m}{Style.RESET}{alias_note}  {t_col}{tag:<8}{Style.RESET}  {Style.GRAY}{desc}{Style.RESET}")
+                print(f"  {Style.BOLD}{Style.CYAN}cx {m}{Style.RESET}{alias_note}  {t_col}{tag:<8}{Style.RESET}  {Style.GRAY}{desc}{Style.RESET}")
             print()
         else:
             print(f"   {Style.DIM}Run 'cx --list' or 'cx find <query>' to browse available actions.{Style.RESET}\n")
@@ -76,7 +76,7 @@ def execute_command(
 
     # Confirmation check
     if spec.confirm and not dry_run:
-        print(f"{Style.YELLOW}{Style.BOLD}⚠️  Action '{actual_id}' requires confirmation. Proceed? [y/N]:{Style.RESET} ", end="", flush=True)
+        print(f"{Style.YELLOW}{Style.BOLD}Run cx {actual_id}?  [y/N]{Style.RESET} ", end="", flush=True)
         try:
             ans = input().strip().lower()
             if ans not in ["y", "yes"]:

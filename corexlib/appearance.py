@@ -17,52 +17,14 @@ def render_theme_preview(theme_name: str):
     t_info = THEMES.get(theme_name)
     if not t_info:
         return
-    st = t_info["styles"]
-    cc = t_info["category_colors"]
-    div = f"  {st['DARK_GRAY']}" + "─" * 52 + "\033[0m"
-
-    print(f"\n  {st['PURPLE']}◈ {st['WHITE']}{Style.BOLD}{t_info['name']}{Style.RESET}")
-    print(f"  {st['GRAY']}{t_info['desc']}{Style.RESET}\n")
-    print(div)
-
-    # Color Swatches
-    print(f"  {Style.BOLD}PALETTE SWATCHES{Style.RESET}")
-    swatches = [
-        f"{st['RED']}██{Style.RESET}",
-        f"{st['ORANGE']}██{Style.RESET}",
-        f"{st['YELLOW']}██{Style.RESET}",
-        f"{st['GREEN']}██{Style.RESET}",
-        f"{st['TEAL']}██{Style.RESET}",
-        f"{st['CYAN']}██{Style.RESET}",
-        f"{st['BLUE']}██{Style.RESET}",
-        f"{st['PURPLE']}██{Style.RESET}",
-        f"{st['MAGENTA']}██{Style.RESET}",
-        f"{st['WHITE']}██{Style.RESET}",
-        f"{st['GRAY']}██{Style.RESET}",
-        f"{st['DARK_GRAY']}██{Style.RESET}",
-    ]
-    print(f"  {' '.join(swatches)}")
-    print(div)
-
-    # Category Badges Preview
-    print(f"  {Style.BOLD}CATEGORY BADGES{Style.RESET}")
-    cats_preview = [
-        f"{cc.get('@ai', '')}@ai{Style.RESET}",
-        f"{cc.get('@audio', '')}@audio{Style.RESET}",
-        f"{cc.get('@gpu', '')}@gpu{Style.RESET}",
-        f"{cc.get('@sys', '')}@sys{Style.RESET}",
-        f"{cc.get('@dev', '')}@dev{Style.RESET}",
-        f"{cc.get('@pinned', '')}@pinned{Style.RESET}",
-    ]
-    print(f"  {'  '.join(cats_preview)}")
-    print(div)
-
-    # Action Row Sample
-    print(f"  {Style.BOLD}SAMPLE ACTION ROW{Style.RESET}")
-    print(f"  {cc.get('@pinned', '')}@pinned {Style.RESET} {st['YELLOW']}★{Style.RESET} {Style.BOLD}{st['WHITE']}vram-watch        {Style.RESET}{st['DARK_GRAY']}│{Style.RESET} {st['GRAY']}Continuous GPU VRAM & temp telemetry{Style.RESET}")
-    print(f"  {cc.get('@ai', '')}@ai     {Style.RESET} {st['DARK_GRAY']}•{Style.RESET} {Style.BOLD}{st['WHITE']}models            {Style.RESET}{st['DARK_GRAY']}│{Style.RESET} {st['GRAY']}Interactive AI model downloader{Style.RESET}")
-    print(div)
-    print(f"  {st['GRAY']}Press [ENTER] to activate and persist to config.toml{Style.RESET}")
+    apply_theme(theme_name, not style.PLAIN)
+    print(style.heading(t_info["name"]))
+    print(f"  {Style.GRAY}{t_info['desc']}{Style.RESET}\n")
+    for role, tone in [("Command", Style.WHITE), ("Details", Style.GRAY), ("Selection", Style.CYAN),
+                       ("Success", Style.GREEN), ("Warning", Style.YELLOW), ("Error", Style.RED)]:
+        print(f"  {tone}Aa   {role}{Style.RESET}")
+    print(f"\n  {Style.CYAN}★{Style.RESET} {Style.BOLD}vram-watch{Style.RESET}    @gpu")
+    print("    models        @ai")
 
 
 def builtin_theme(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
@@ -77,45 +39,31 @@ def builtin_theme(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
             return
         if sub in THEMES:
             set_config_theme(sub, cfg.source_path)
-            apply_theme(sub)
+            apply_theme(sub, cfg.color)
             log_success(f"Active theme set to '{sub}'. Saved to {CONFIG_FILE}.")
             return
         log_error(f"Unknown theme '{sub}'. Available themes: {', '.join(THEMES.keys())}")
         return
 
     # Interactive FZF chooser
-    self_exe = self_command()
+    self_exe = self_command(cfg.source_path)
     items = []
     for tid, tinfo in THEMES.items():
-        is_cur = " ★ (active)" if tid == style.CURRENT_THEME else ""
+        is_cur = "  (active)" if tid == style.CURRENT_THEME else ""
         items.append(f"{tid}\t{tinfo['name']}{is_cur}\t{tinfo['desc']}")
 
     preview_call = f"{self_exe} __preview_theme {{1}}"
     extra = [
         "--delimiter=\t",
-        "--with-nth=1,2,3",
-        "--border=rounded",
-        "--border-label= 🎨 COREX THEME STUDIO ",
-        "--border-label-pos=3",
-        "--preview-window=right:50%:border-rounded:wrap",
-        "--preview-label= THEME PREVIEW ",
-        "--preview-label-pos=3",
-        "--header= Select a theme to preview live. Press [Enter] to apply. ",
-        "--header-label= PALETTES ",
-        "--header-label-pos=3",
-        "--footer= [Enter] Apply Theme  │  [ESC] Cancel ",
-        "--footer-label= CONTROLS ",
-        "--footer-label-pos=3",
-        "--prompt=  ◈ theme ❯ ",
-        "--pointer=▶ ",
-        "--marker=◈ ",
+        "--with-nth=2,1,3",
+        "--footer=Enter Apply    Esc Cancel",
     ]
-    sel = run_fzf(items, prompt="  ◈ theme ❯ ", preview_cmd=preview_call, preview_window="right:50%:border-rounded:wrap", extra_args=extra)
+    sel = run_fzf(items, prompt="Theme", preview_cmd=preview_call, extra_args=extra)
     if not sel:
         return
 
     chosen_theme = sel[0].split("\t")[0].strip()
     if chosen_theme in THEMES:
         set_config_theme(chosen_theme, cfg.source_path)
-        apply_theme(chosen_theme)
+        apply_theme(chosen_theme, cfg.color)
         log_success(f"Theme '{chosen_theme}' applied and saved to {CONFIG_FILE}.")

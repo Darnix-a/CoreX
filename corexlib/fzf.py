@@ -13,14 +13,31 @@ from .style import get_fzf_theme_colors, log_error
 # ---------------------------------------------------------------------------
 # FZF Helper
 # ---------------------------------------------------------------------------
+def menu_args(prompt: str):
+    cols, rows = shutil.get_terminal_size()
+    title = prompt.strip(" >❯◈")
+    margin = "1,2" if cols >= 88 and rows >= 20 else "0,1"
+    return [
+        "fzf", "--ansi", "--layout=reverse", "--border=none", "--no-separator",
+        "--info=inline-right", "--pointer=›", "--marker=+", "--header-first",
+        f"--margin={margin}", f"--prompt={title}  ›  ",
+        f"--color={get_fzf_theme_colors()}",
+    ]
+
+
+def preview_layout(percent=40):
+    return f"right:{percent}%:border-none:wrap:<96(down:42%:border-top:wrap)"
+
+
 def run_fzf(
     items: List[str],
     prompt: str = "cx > ",
     preview_cmd: Optional[str] = None,
     multi: bool = False,
     header: Optional[str] = None,
-    preview_window: str = "right:55%:border-left:wrap",
+    preview_window: Optional[str] = None,
     extra_args: Optional[List[str]] = None,
+    classic: bool = False,
 ) -> List[str]:
     if not shutil.which("fzf"):
         log_error(f"'fzf' is required for interactive navigation. Run: {get_install_hint('fzf')}")
@@ -31,18 +48,13 @@ def run_fzf(
             return ["", items[0]] if items else []
         return [items[0]] if items else []
 
-    fzf_args = [
-        "fzf",
-        "--ansi",
-        f"--with-shell={ACTION_SHELL} -c",
-        f"--prompt={prompt}",
-        "--height=85%",
-        "--layout=reverse",
-        "--border=rounded",
-        "--scrollbar=│",
-        "--info=inline-right",
-        f"--color={get_fzf_theme_colors()}",
-    ]
+    fzf_args = menu_args(prompt) + [f"--with-shell={ACTION_SHELL} -c"]
+    if classic:
+        fzf_args = ["fzf", "--ansi", f"--with-shell={ACTION_SHELL} -c", f"--prompt={prompt}",
+                    "--height=85%", "--layout=reverse", "--border=rounded", "--scrollbar=│",
+                    "--info=inline-right", f"--color={get_fzf_theme_colors()}"]
+    if preview_window is None:
+        preview_window = preview_layout()
 
     if multi:
         fzf_args.append("--multi")

@@ -1,12 +1,12 @@
 # CoreX usage and configuration
 
-CoreX (`cx`) is an fzf-powered command launcher and collection of small terminal tools for Linux and macOS.
+CoreX (`cx`) is a keyboard-driven command launcher and collection of small terminal tools for Linux and macOS.
 
 I built it because I kept forgetting the commands I use for system maintenance, media, networking and development. Instead of keeping another list of shell aliases, I wanted to be able to search for what I needed and run it from one place.
 
 There are 184 stock actions, plus whatever you add yourself. Most are ordinary Bash commands defined in TOML; more involved tools are implemented in Python. CoreX itself uses the standard library, so there is no Python dependency installation.
 
-The 4.0 release brings Linux and macOS into one codebase.
+CoreX 4.1.0 adds a searchable command workspace on Linux and macOS.
 
 ## Install
 
@@ -52,10 +52,14 @@ cx pin disks               # keep an action at the top
 cx stats                   # see your local action history
 ```
 
-Inside the launcher, type a search term or a tag such as `@dev`, `@net`, `@audio`, `@sys`, or `@pinned`.
+The full workspace needs 104 columns and 20 rows. In a smaller terminal, resize or press C for compact mode (32 × 9 minimum). Use `COREX_UI=fzf cx` for the classic picker.
+
+Inside the launcher, type a command name, alias, description or a tag such as `@dev`, `@net`, `@audio`, `@sys`, or `@pinned`.
 
 | Key | Action |
 | --- | --- |
+| ← → | Browse favorites, recent commands and categories |
+| ↑ ↓ | Select a command |
 | Enter | Run the selected action |
 | Tab | Pin or unpin it |
 | Ctrl+N | Create a custom action |
@@ -63,7 +67,11 @@ Inside the launcher, type a search term or a tag such as `@dev`, `@net`, `@audio
 | Ctrl+D | Preview execution |
 | Ctrl+Y | Copy the command |
 | Ctrl+E | Edit the command before running |
-| ? | Toggle the preview |
+| ? | Toggle the inspector |
+| Ctrl+V | Open full details and run any configured preview |
+| Ctrl+G | Show shortcuts |
+| Ctrl+U | Clear search |
+| Esc | Back or quit |
 
 ## Linux and macOS
 
@@ -82,7 +90,7 @@ The user config is `~/.config/corex/config.toml`. You only need to write your ch
 ```toml
 [general]
 editor = "nvim"
-theme = "catppuccin-mocha"
+theme = "ember"
 
 [commands.project-status]
 category = "Custom Actions"
@@ -143,7 +151,7 @@ The executable is intentionally small. Code is grouped by responsibility in [cor
 
 - `cli.py`, `runner.py`, `dispatch.py` deal with command-line arguments and execution.
 - `config.py`, `catalog.py`, `state.py` manage configuration, action IDs, and user state.
-- `launcher.py`, `fzf.py`, `style.py` handle the terminal interface.
+- `launcher.py`, `workspace.py`, `fzf.py`, `style.py` handle the terminal interface.
 - `platform_utils.py`, `mac_actions.py`, `macos_native.py`, `job_backend.py` cover platform differences.
 - The other feature modules are named for their respective tools.
 

@@ -2,6 +2,7 @@
 
 from typing import Any
 from typing import Dict
+import os
 import re
 import sys
 
@@ -288,68 +289,140 @@ THEMES: Dict[str, Dict[str, Any]] = {
 }
 
 
-CURRENT_THEME = "catppuccin-mocha"
+# Inherit the terminal canvas outside fzf. Use indexed colors when RGB is absent.
+def editorial():
+    rgb = os.getenv("COLORTERM", "").lower() in ("truecolor", "24bit")
+    palette = {
+        "ink": ("#f4eee4", 230), "secondary": ("#bab1a6", 250),
+        "accent": ("#f39b62", 215), "success": ("#a9c19a", 150),
+        "danger": ("#ff9585", 210), "paper": ("#191714", 234),
+        "selection": ("#39322b", 237), "rule": ("#655c53", 242),
+    }
+
+    def ansi(role):
+        value, index = palette[role]
+        if rgb:
+            r, g, b = bytes.fromhex(value[1:])
+            return f"\033[38;2;{r};{g};{b}m"
+        return f"\033[38;5;{index}m"
+
+    roles = dict(RED="danger", GREEN="success", YELLOW="accent", BLUE="secondary",
+                 MAGENTA="accent", CYAN="accent", WHITE="ink", GRAY="secondary",
+                 DARK_GRAY="secondary", ORANGE="accent", PURPLE="accent", TEAL="secondary")
+    fields = {"bg": "paper", "bg+": "selection", "fg": "ink", "fg+": "ink",
+              "hl": "accent", "hl+": "accent", "pointer": "accent", "marker": "accent",
+              "prompt": "accent", "header": "secondary", "info": "secondary",
+              "border": "rule", "spinner": "accent", "footer": "secondary"}
+    return {
+        "name": "Ember", "desc": "Ivory on charcoal with burnt orange highlights",
+        "styles": {key: ansi(role) for key, role in roles.items()},
+        "category_colors": {tag: ansi("secondary") for tag in CATEGORY_COLORS},
+        "fzf": ",".join(f"{key}:{palette[role][0 if rgb else 1]}" for key, role in fields.items()),
+    }
 
 
-def apply_theme(name: str):
-    global CURRENT_THEME
-    theme_key = name.lower().strip()
-    if theme_key not in THEMES:
-        theme_key = "catppuccin-mocha"
-    CURRENT_THEME = theme_key
-    t = THEMES[theme_key]
-    for k, v in t["styles"].items():
-        if hasattr(Style, k):
-            setattr(Style, k, v)
-    CATEGORY_COLORS.update(t["category_colors"])
+THEMES = {"ember": editorial(), **THEMES}
+CURRENT_THEME = "ember"
+_ATTRIBUTES = {k: v for k, v in vars(Style).items() if k.isupper()}
+PLAIN = False
+
+
+def apply_theme(name: str, color=True):
+    global CURRENT_THEME, PLAIN
+    key = name.lower().strip()
+    CURRENT_THEME = key if key in THEMES else "catppuccin-mocha"
+    PLAIN = not color or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb"
+    theme = THEMES[CURRENT_THEME]
+    for k, v in {**_ATTRIBUTES, **theme["styles"]}.items():
+        setattr(Style, k, "" if PLAIN else v)
+    CATEGORY_COLORS.update({k: "" if PLAIN else v for k, v in theme["category_colors"].items()})
+
+
+apply_theme(CURRENT_THEME)
 
 
 def get_fzf_theme_colors() -> str:
-    return THEMES.get(CURRENT_THEME, THEMES["catppuccin-mocha"])["fzf"]
+    return "bw" if PLAIN else THEMES[CURRENT_THEME]["fzf"]
+
+
+def heading(title, detail=""):
+    suffix = f"   {Style.GRAY}{detail}{Style.RESET}" if detail else ""
+    return f"  {Style.BOLD}{title}{Style.RESET}{suffix}"
+
+
+def choices(labels):
+    for number, label in enumerate(labels, 1):
+        print(f"  {Style.CYAN}{number}{Style.RESET}   {label}")
 
 
 def print_banner(dry_run: bool = False, bg_run: bool = False):
-    badges = []
-    if dry_run:
-        badges.append(f"{Style.YELLOW}[DRY-RUN]{Style.RESET}")
-    if bg_run:
-        badges.append(f"{Style.PURPLE}[BG-DAEMON]{Style.RESET}")
-    badge_str = (" " + " ".join(badges)) if badges else ""
-    banner = f"""
-{Style.CYAN}{Style.BOLD}   ______                     _  __
-  / ____/____   _____ ___     | |/ /
- / /    / __ \\ / ___// _ \\    |   /
-/ /___ / /_/ // /   /  __/   /   |
-\\____/ \\____//_/    \\___/   /_/|_|  {Style.GRAY}CoreX v{VERSION}{badge_str}
-{Style.DARK_GRAY}──────────────────────────────────────────────────────────────────{Style.RESET}"""
-    print(banner)
+    modes = ("  DRY-RUN" if dry_run else "") + ("  BG-DAEMON" if bg_run else "")
+    print(heading("CoreX", f"v{VERSION}") + Style.YELLOW + modes + Style.RESET)
 
 
 def log_info(msg: str):
-    print(f"{Style.BLUE}{Style.BOLD}◈{Style.RESET} {msg}")
+    print(f"{Style.BLUE}{Style.BOLD}Info {Style.RESET} {msg}")
 
 
 def log_success(msg: str):
-    print(f"{Style.GREEN}{Style.BOLD}✔{Style.RESET} {msg}")
+    print(f"{Style.GREEN}{Style.BOLD}Done {Style.RESET} {msg}")
 
 
 def log_warn(msg: str):
-    print(f"{Style.YELLOW}{Style.BOLD}▲{Style.RESET} {msg}")
+    print(f"{Style.YELLOW}{Style.BOLD}Warning {Style.RESET} {msg}")
 
 
 def log_error(msg: str):
-    print(f"{Style.RED}{Style.BOLD}✖{Style.RESET} {msg}", file=sys.stderr)
+    print(f"{Style.RED}{Style.BOLD}Error {Style.RESET} {msg}", file=sys.stderr)
 
 
 def log_step(step: str, detail: str):
-    print(f"{Style.CYAN}{Style.BOLD}λ{Style.RESET} {Style.BOLD}{step}:{Style.RESET} {Style.GRAY}{detail}{Style.RESET}")
+    print(f"{Style.CYAN}{Style.BOLD}  {Style.RESET} {Style.BOLD}{step}:{Style.RESET} {Style.GRAY}{detail}{Style.RESET}")
 
 
 def box_header(title: str, width: int = 70, color: str = Style.CYAN) -> str:
-    title_str = f" {title} " if title else ""
-    line = "─" * max(0, width - len(title_str) - 3)
-    return f"{color}╭─{Style.BOLD}{Style.WHITE}{title_str}{Style.RESET}{color}{line}╮{Style.RESET}"
+    return heading(title)
 
 
 def box_footer(width: int = 70, color: str = Style.CYAN) -> str:
-    return f"{color}╰{'─' * max(0, width - 2)}╯{Style.RESET}"
+    return ""
+
+
+def print_reference(reference):
+    import shutil
+    import textwrap
+
+    width = max(24, shutil.get_terminal_size().columns - 3)
+    for line in reference.splitlines():
+        if not line:
+            print()
+        elif not line.startswith(" "):
+            print(heading(line))
+        else:
+            fields = re.split(r" {2,}", line.strip(), maxsplit=1)
+            if len(fields) == 1 or line.strip().count("@") > 1:
+                print(textwrap.fill(line.strip(), width, initial_indent="  ", subsequent_indent="  "))
+                continue
+            key, desc = fields
+            if len(key) <= 36 and width >= 70:
+                wrapped = textwrap.wrap(desc, width - 40)
+                print(f"  {Style.CYAN}{key:<37}{Style.RESET} {wrapped[0]}")
+                for part in wrapped[1:]:
+                    print(" " * 40 + part)
+            else:
+                print(f"  {Style.CYAN}{key}{Style.RESET}")
+                print(textwrap.indent(textwrap.fill(desc, width-4), "    "))
+
+
+def workspace_colors():
+    if PLAIN:
+        return "", "", ""
+    fields = dict(pair.split(":", 1) for pair in get_fzf_theme_colors().split(","))
+
+    def color(value, channel=48):
+        if value.startswith("#"):
+            r, g, b = bytes.fromhex(value[1:])
+            return f"\033[{channel};2;{r};{g};{b}m"
+        return f"\033[{channel};5;{value}m"
+
+    return color(fields["bg"]), color(fields["bg+"]), color(fields["border"], 38)

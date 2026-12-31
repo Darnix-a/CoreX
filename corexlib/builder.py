@@ -17,7 +17,7 @@ from .completions import generate_bash_completions, generate_fish_completions, g
 from .config import CoreXConfig, changed_fields, get_default_editor, initialize_user_config, invalidate_config_cache, load_config, read_config_toml
 from .fzf import run_fzf
 from .settings import ACTION_SHELL, CONFIG_FILE
-from .style import Style, box_footer, box_header, get_tag_color, log_error, log_info, log_success, log_warn
+from .style import choices, Style, box_footer, box_header, get_tag_color, log_error, log_info, log_success, log_warn
 
 # ---------------------------------------------------------------------------
 # IN-APP COMMAND BUILDER & ACTION STUDIO
@@ -173,7 +173,7 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
     # Step 1: Command Identifier
     cid = ""
     while not cid:
-        raw_id = prompt_user(f"◈ {Style.BOLD}[1/6] Command ID / Slug{Style.RESET} [e.g. fast-backup, clean-pacman]: ", default=initial_id or "")
+        raw_id = prompt_user(f"  {Style.BOLD}[1/6] Command ID / Slug{Style.RESET} [e.g. fast-backup, clean-pacman]: ", default=initial_id or "")
         cid = re.sub(r"[^a-zA-Z0-9_\-]", "-", raw_id.lower()).strip("-")
         if not cid:
             log_warn("Command ID cannot be empty.")
@@ -187,7 +187,7 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
 
     # Step 2: Category
     cats = list(CATEGORY_TAGS.keys())
-    print(f"\n◈ {Style.BOLD}[2/6] Select Category:{Style.RESET}")
+    print(f"\n  {Style.BOLD}[2/6] Select Category:{Style.RESET}")
     for idx, cat_name in enumerate(cats, 1):
         tag = CATEGORY_TAGS[cat_name]
         color = get_tag_color(tag)
@@ -217,13 +217,13 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
 
     # Step 3: Description
     print()
-    desc = prompt_user(f"◈ {Style.BOLD}[3/6] Short Description{Style.RESET}: ", default=f"User action: {cid}")
+    desc = prompt_user(f"  {Style.BOLD}[3/6] Short Description{Style.RESET}: ", default=f"User action: {cid}")
 
     # Step 4: Shell Command & Live Syntax Validation
     print()
     cmd_str = ""
     while not cmd_str:
-        cmd_str = prompt_user(f"◈ {Style.BOLD}[4/6] Shell Command to Execute{Style.RESET}: ")
+        cmd_str = prompt_user(f"  {Style.BOLD}[4/6] Shell Command to Execute{Style.RESET}: ")
         if not cmd_str:
             log_warn("Command string cannot be empty.")
             continue
@@ -244,12 +244,12 @@ def wizard_create_action(cfg: CoreXConfig, initial_id: Optional[str] = None):
     # Step 5: Live Preview Command
     print()
     prev_default = f"echo 'Action: {cid} | Runs: {cmd_str[:40]}...'"
-    preview_cmd = prompt_user(f"◈ {Style.BOLD}[5/6] Live Preview Command{Style.RESET} (press Enter for default): ", default=prev_default)
+    preview_cmd = prompt_user(f"  {Style.BOLD}[5/6] Live Preview Command{Style.RESET} (press Enter for default): ", default=prev_default)
 
     # Step 6: Privileges, Confirmation & Dependencies
     print()
     default_sudo = "y" if "sudo" in cmd_str else "n"
-    sudo_ans = prompt_user(f"◈ {Style.BOLD}[6/6] Execution Options:{Style.RESET}\n  Requires Sudo / Root privileges? [{'Y/n' if default_sudo == 'y' else 'y/N'}]: ", default=default_sudo).lower()
+    sudo_ans = prompt_user(f"  {Style.BOLD}[6/6] Execution Options:{Style.RESET}\n  Requires Sudo / Root privileges? [{'Y/n' if default_sudo == 'y' else 'y/N'}]: ", default=default_sudo).lower()
     req_sudo = sudo_ans in ("y", "yes")
 
     conf_ans = prompt_user("  Prompt for confirmation before executing? [y/N]: ", default="n").lower()
@@ -309,9 +309,10 @@ def wizard_edit_action(cfg: CoreXConfig, target_id: Optional[str] = None):
         items = [f"{c.id}\t{c.description}" for c in cfg.commands.values()]
         if shutil.which("fzf") and sys.stdin.isatty():
             sel = run_fzf(items, prompt="Select action to edit > ")
-            if sel:
-                cid = sel[0].split("\t")[0].strip()
-        if not cid:
+            if not sel:
+                return
+            cid = sel[0].split("\t")[0].strip()
+        else:
             cid = prompt_user("Enter action ID to edit: ").strip()
 
     if not cid or cid not in cfg.commands:
@@ -373,9 +374,10 @@ def wizard_delete_action(cfg: CoreXConfig, target_id: Optional[str] = None):
         items = [f"{c.id}\t{c.description}" for c in cfg.commands.values()]
         if shutil.which("fzf") and sys.stdin.isatty():
             sel = run_fzf(items, prompt="Select action to delete > ")
-            if sel:
-                cid = sel[0].split("\t")[0].strip()
-        if not cid:
+            if not sel:
+                return
+            cid = sel[0].split("\t")[0].strip()
+        else:
             cid = prompt_user("Enter action ID to delete: ").strip()
 
     if not cid or cid not in cfg.commands:
@@ -406,9 +408,10 @@ def wizard_test_action(cfg: CoreXConfig, target_id: Optional[str] = None):
         items = [f"{c.id}\t{c.description}" for c in cfg.commands.values()]
         if shutil.which("fzf") and sys.stdin.isatty():
             sel = run_fzf(items, prompt="Select action to test > ")
-            if sel:
-                cid = sel[0].split("\t")[0].strip()
-        if not cid:
+            if not sel:
+                return
+            cid = sel[0].split("\t")[0].strip()
+        else:
             cid = prompt_user("Enter action ID to test: ").strip()
 
     if not cid or cid not in cfg.commands:
@@ -460,13 +463,9 @@ def builtin_builder(cfg: CoreXConfig, extra_args: Optional[List[str]] = None):
             return
 
         while True:
-            print(f"\n{box_header('COREX COMMAND BUILDER & ACTION STUDIO', color=Style.CYAN)}")
-            print(f"  {Style.BOLD}[1]{Style.RESET} ⚡ Create New Action (Step-by-Step Wizard)")
-            print(f"  {Style.BOLD}[2]{Style.RESET} ✎  Edit Existing Action")
-            print(f"  {Style.BOLD}[3]{Style.RESET} ✖  Delete Action")
-            print(f"  {Style.BOLD}[4]{Style.RESET} ◈  Test & Validate Action Syntax")
-            print(f"  {Style.BOLD}[5]{Style.RESET} ⏻  Exit Studio")
-            print(box_footer(color=Style.CYAN))
+            print("\n" + box_header("Command builder"))
+            choices(["Create an action", "Edit an action", "Delete an action", "Test syntax", "Back"])
+            print()
 
             choice = prompt_user("Select an option [1-5, default: 1]: ", default="1").strip()
             if choice == "1":
