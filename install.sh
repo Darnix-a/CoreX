@@ -197,7 +197,7 @@ echo -e "${GREEN}${BOLD}══════════════════�
 echo -e "\nQuick Start:"
 echo -e "  • Run ${CYAN}${BOLD}cx${RESET} to open the interactive menu (type ${YELLOW}@tag${RESET} to filter)"
 echo -e "  • Favorites: Highlight any action and press ${CYAN}${BOLD}Tab${RESET} in TUI to Pin/Unpin (filter with ${YELLOW}@pinned${RESET})"
-echo -e "  • Themes: Run ${CYAN}${BOLD}cx theme${RESET} to preview and switch between 6 color themes"
+echo -e "  • Themes: Run ${CYAN}${BOLD}cx theme${RESET} to preview themes and choose a palette"
 echo -e "  • Run ${CYAN}${BOLD}cx <command>${RESET} for zero-latency direct execution (e.g. ${CYAN}cx comfy-boot${RESET}, ${CYAN}cx vram-watch${RESET})"
 echo -e "  • Run ${CYAN}${BOLD}cx --dry-run <command>${RESET} to preview actions safely"
 echo -e "  • Run ${CYAN}${BOLD}cx --bg <command>${RESET} to detach into a background process"
